@@ -12,9 +12,9 @@ from .demo import DemoModel, create_demo
 from .model_pool import ModelPool
 from .models import AnthropicModel, ChatModel
 from .runtime import Agent, Limits
-from .sandbox import DockerExecutor
+from .sandbox import DEFAULT_DOCKER_IMAGE, DockerExecutor
 from .store import Store
-from .tools import Policy, shell_command, test_subprocess_env
+from .tools import LocalExecutor, Policy, shell_command, test_subprocess_env
 
 
 def load_env(path: Path | None) -> dict[str, str]:
@@ -155,10 +155,10 @@ def parser() -> argparse.ArgumentParser:
     execution.add_argument("--no-delegate", action="store_true", help="禁用只读任务委派，便于消融分析")
     execution.add_argument("--disable-tool", action="append", default=[], metavar="NAME", help="禁用一个工具，可重复")
     execution.add_argument("--enable-bash", action="store_true", help="启用工作区 bash 终端命令工具（需要执行权限）")
-    execution.add_argument("--sandbox", choices=["local", "docker"], default="local",
-                           help="测试与 bash 执行环境：local（本机进程）或 docker（断网限资源容器沙箱）")
-    execution.add_argument("--sandbox-image", default="python:3.12-slim",
-                           help="Docker 沙箱镜像，默认 python:3.12-slim")
+    execution.add_argument("--sandbox", choices=["local", "docker"],
+                           help="测试与 bash 执行环境；恢复时沿用会话配置，新会话默认 local")
+    execution.add_argument("--sandbox-image",
+                           help=f"Docker 沙箱镜像；恢复时沿用会话配置，新会话默认 {DEFAULT_DOCKER_IMAGE}")
     execution.add_argument("--tool-profile", choices=["default", "pi"], default="default",
                            help="工具集模式：default 为完整受控工具集，pi 为精简 4 工具模式")
     execution.add_argument("--enable-memory", action="store_true", help="启用 L1/L2/L3 三层会话记忆扩展")
@@ -201,7 +201,7 @@ def _tool_preview(name: str, arguments) -> str:
 
 def run_chat(agent: Agent, workspace: Path, store: Store, policy: Policy, *,
              session_id: str | None = None, stream: bool = True,
-             input_fn=input, output=None, switch_model=None) -> int:
+             input_fn=input, output=None, switch_model=None, select_executor=None) -> int:
     out = output or sys.stdout
     sid = session_id
     state = {"mode": None, "printed": False}
@@ -327,6 +327,8 @@ def run_chat(agent: Agent, workspace: Path, store: Store, policy: Policy, *,
                 old_sid = sid
                 new_sid = store.fork(sid, up_to_event_id=cutoff, label=label)
                 agent.copy_session_pins(old_sid, new_sid)
+                if select_executor:
+                    agent.executor = select_executor(new_sid)
                 sid = new_sid
                 emit(f"已分叉并切换到新分支：{sid}" + (f" [{label}]" if label else ""))
             except ValueError as exc:
@@ -345,6 +347,8 @@ def run_chat(agent: Agent, workspace: Path, store: Store, policy: Policy, *,
                 if row["parent_id"] is not None:
                     emit("不能切换到只读子任务会话。")
                     continue
+                if select_executor:
+                    agent.executor = select_executor(target)
                 sid = target
                 emit(f"已切换到分支：{sid}")
             except ValueError as exc:
@@ -521,12 +525,22 @@ def main(argv: list[str] | None = None) -> int:
                 policy = Policy(args.allow_write, args.allow_exec, confirm=confirm, pass_env=tuple(args.pass_env))
                 enable_bash = args.enable_bash or args.tool_profile == "pi"
             tool_profile = args.tool_profile
-            executor = DockerExecutor(args.sandbox_image) if args.sandbox == "docker" else None
             plugins = args.plugin
             task = args.message if args.command == "resume" else getattr(args, "task", "")
 
         if store is None:
             store = Store(database.resolve())
+
+        if args.command != "demo":
+            def select_executor(session_id):
+                saved = (store.sandbox_config(session_id) or {}) if session_id else {}
+                if (args.sandbox or saved.get("mode")) != "docker":
+                    return LocalExecutor() if args.sandbox == "local" else None
+                image = args.sandbox_image or saved.get("image") or DEFAULT_DOCKER_IMAGE
+                excluded = (args.env_file,) if args.env_file else ()
+                return DockerExecutor(image, excluded_paths=excluded)
+
+            executor = select_executor(sid)
 
         if args.command == "chat":
             active_provider = provider
@@ -553,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
                           executor=executor)
             try:
                 return run_chat(agent, workspace, store, policy, session_id=sid, stream=not args.no_stream,
-                                switch_model=switch_model)
+                                switch_model=switch_model, select_executor=select_executor)
             finally:
                 agent.close()
 

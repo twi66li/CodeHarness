@@ -13,7 +13,7 @@ from .context import Context
 from .extensions import ExtensionHost
 from .memory import register_memory_extension
 from .models import Model, ModelError, Reply
-from .sandbox import Executor
+from .sandbox import DEFAULT_DOCKER_IMAGE, DockerExecutor, Executor
 from .store import Store
 from .tokens import Calibrator, estimate_json
 from .tools import Policy, Registry, Tool, ToolError, Workspace, integer, parameters, register_workspace_tools, string
@@ -238,12 +238,16 @@ class Agent:
     def _open_session(self, task: str, session_id: str | None, parent_id: str | None,
                       readonly: bool, context: Context) -> tuple[str, bool, dict]:
         snapshot = self.workspace.snapshot(use_cache=False)
+        saved_sandbox = None
         if session_id:
             session = self.store.session(session_id)
             if Path(session["workspace"]).resolve() != self.workspace.root:
                 raise ValueError("恢复时的工作区与原会话不一致")
             readonly = bool(session["parent_id"])
             sid = session_id
+            saved_sandbox = self.store.sandbox_config(sid)
+            if self.executor is None and saved_sandbox and saved_sandbox["mode"] == "docker":
+                self.executor = DockerExecutor(saved_sandbox.get("image", DEFAULT_DOCKER_IMAGE))
             self.store.repair_pending(sid)
             events = self.store.events(sid, expand=False)
             baselines = [e["data"] for e in events if e["kind"] == "baseline"]
@@ -260,6 +264,21 @@ class Agent:
             self.store.append(sid, "message", {"role": "system", "content": context.system(
                 readonly, tool_profile=self.tool_profile, enable_bash=self.enable_bash)})
             self.store.append(sid, "message", {"role": "user", "content": task})
+        if isinstance(self.executor, DockerExecutor):
+            if saved_sandbox:
+                self.executor.excluded_paths.update((self.workspace.root / path).resolve()
+                                                    for path in saved_sandbox.get("excluded_paths", ()))
+            self.executor.exclude_store(self.store.path)
+            sandbox = {"mode": "docker", "image": self.executor.image}
+            excluded = sorted(path.relative_to(self.workspace.root).as_posix()
+                              for path in self.executor.excluded_paths if path.is_relative_to(self.workspace.root))
+            if excluded:
+                sandbox["excluded_paths"] = excluded
+        else:
+            sandbox = {"mode": "local"}
+        if saved_sandbox != sandbox:
+            self.store.append(sid, "sandbox_config", sandbox)
+        if not session_id:
             self._save_snapshot(sid, "baseline", snapshot)
         self.store.status(sid, "running")
         self.observe("session", {"id": sid, "readonly": readonly})

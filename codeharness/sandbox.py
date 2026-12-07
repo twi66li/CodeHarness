@@ -4,9 +4,18 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
+import tempfile
+import time
 from typing import Protocol
 import uuid
+
+from .workspace_files import file_digest, protected
+
+
+DEFAULT_DOCKER_IMAGE = "python:3.12-slim"
 
 
 @dataclass(frozen=True)
@@ -41,9 +50,12 @@ class DockerExecutor:
 
     mode = "docker"
 
-    def __init__(self, image: str = "python:3.12-slim", *, memory: str = "512m",
-                 cpus: str = "1", pids_limit: int = 64, network: str = "none"):
+    def __init__(self, image: str = DEFAULT_DOCKER_IMAGE, *, memory: str = "512m",
+                 cpus: str = "1", pids_limit: int = 64, network: str = "none",
+                 excluded_paths: tuple[Path, ...] = ()):
         self.image = _valid_token(image, "sandbox image")
+        if self.image.startswith("-"):
+            raise ValueError("sandbox image 必须是镜像名")
         self.memory = _valid_token(memory, "sandbox memory")
         self.cpus = _valid_token(cpus, "sandbox cpus")
         self.network = _valid_token(network, "sandbox network")
@@ -52,6 +64,12 @@ class DockerExecutor:
         if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", self.cpus):
             raise ValueError("sandbox cpus 必须是正数")
         self.pids_limit = pids_limit
+        self.excluded_paths = {path.resolve() for path in excluded_paths}
+
+    def exclude_store(self, path: Path):
+        path = path.resolve()
+        self.excluded_paths.update(path.with_name(path.name + suffix)
+                                   for suffix in ("", "-wal", "-shm", "-journal"))
 
     def python_executable(self) -> str:
         return "python"
@@ -95,10 +113,98 @@ class DockerExecutor:
         cmd.extend(inner_argv)
         return cmd
 
+    @staticmethod
+    def _files(root: Path, excluded: set[Path]):
+        def allowed(path: Path) -> bool:
+            return (not protected(path.name) and path not in excluded
+                    and not path.is_symlink() and path.resolve() == path)
+
+        for current, directories, names in os.walk(root):
+            directory = Path(current)
+            directories[:] = [name for name in directories if allowed(directory / name)]
+            for name in names:
+                path = directory / name
+                if allowed(path) and path.is_file():
+                    yield path.relative_to(root)
+
+    @staticmethod
+    def _fingerprint(path: Path) -> tuple[str, int] | None:
+        if not path.exists():
+            return None
+        mode = path.stat().st_mode
+        if not stat.S_ISREG(mode):
+            raise RuntimeError(f"Docker 工作区同步只支持普通文件：{path.name}")
+        return file_digest(path), stat.S_IMODE(mode)
+
+    def _sync(self, root: Path, staged: Path, before: dict, excluded: set[Path]):
+        after = {path: self._fingerprint(staged / path) for path in self._files(staged, excluded)}
+        for relative in before.keys() - after.keys():
+            path = staged / relative
+            if path.is_symlink() or path.resolve() != path or path.exists():
+                raise RuntimeError(f"Docker 工作区同步只支持普通文件：{relative.as_posix()}")
+        changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+        if not changed:
+            return
+
+        def check(relative: Path):
+            target = root / relative
+            if (target.is_symlink() or target.resolve() != target
+                    or self._fingerprint(target) != before.get(relative)):
+                raise RuntimeError(f"容器运行期间工作区文件已变化：{relative.as_posix()}")
+
+        with tempfile.TemporaryDirectory(prefix=".codeharness-patch-", dir=root) as temp:
+            prepared, applied = [], []
+            for index, relative in enumerate(changed):
+                check(relative)
+                target = root / relative
+                backup = shutil.copy2(target, Path(temp) / f"before-{index}") if relative in before else None
+                replacement = (shutil.copy2(staged / relative, Path(temp) / f"after-{index}")
+                               if relative in after else None)
+                prepared.append((relative, target, backup, replacement))
+
+            try:
+                for relative, target, backup, replacement in prepared:
+                    check(relative)
+                    if replacement is None:
+                        target.unlink()
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(replacement, target)
+                    applied.append((target, backup))
+            except (OSError, RuntimeError):
+                for target, backup in reversed(applied):
+                    if backup is None:
+                        target.unlink()
+                    else:
+                        os.replace(backup, target)
+                raise
+
     def _run(self, inner_argv: list[str], cwd: Path, env: dict[str, str], timeout: float,
              pass_env: tuple[str, ...]) -> ExecResult:
+        started = time.monotonic()
+        root = cwd.resolve()
+        with tempfile.TemporaryDirectory(prefix="codeharness-sandbox-") as temp:
+            staged = Path(temp).resolve()
+            excluded = {staged / path.relative_to(root) for path in self.excluded_paths if path.is_relative_to(root)}
+            before = {}
+            for relative in self._files(root, self.excluded_paths | {staged}):
+                target = staged / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(root / relative, target, follow_symlinks=False)
+                before[relative] = self._fingerprint(target)
+                if time.monotonic() - started >= timeout:
+                    raise subprocess.TimeoutExpired("docker", timeout)
+            remaining = timeout - (time.monotonic() - started)
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("docker", timeout)
+            result = self._run_container(inner_argv, staged, env, remaining, pass_env)
+            self._sync(root, staged, before, excluded)
+            return result
+
+    def _run_container(self, inner_argv: list[str], staged: Path, env: dict[str, str], timeout: float,
+                       pass_env: tuple[str, ...]) -> ExecResult:
         name = f"codeharness-{uuid.uuid4().hex[:12]}"
-        cmd = self.build_command(inner_argv, cwd, env, name, pass_env=pass_env)
+        cmd = self.build_command(inner_argv, staged, env, name, pass_env=pass_env)
         try:
             process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except FileNotFoundError as exc:

@@ -15,26 +15,18 @@ import time
 from typing import Callable
 
 from .sandbox import ExecResult, Executor
+from .workspace_files import file_digest, protected
 
 
 class ToolError(RuntimeError):
     pass
 
 
-HIDDEN = {".git", ".venv", "venv", ".idea", ".codeharness", ".ssh", ".aws", "node_modules", "__pycache__"}
-PRIVATE_FILENAMES = {".netrc", ".pypirc", ".npmrc", ".git-credentials"}
 WALK_IGNORED = {"dist", "build", "target", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "htmlcov", ".next"}
 TEST_ENV_NAMES = {
     "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
     "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "LANG", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX",
 }
-
-
-def protected(name: str) -> bool:
-    name = name.casefold()
-    return (name in HIDDEN or name in PRIVATE_FILENAMES or
-            name.startswith((".env", "id_rsa", "id_ed25519", ".codeharness-patch-"))
-            or name.endswith((".pem", ".key", ".p12")))
 
 
 def test_subprocess_env(pass_env: tuple[str, ...] = ()) -> dict[str, str]:
@@ -108,7 +100,7 @@ class Workspace:
     def _cache_digest(self, target: Path, raw: bytes | None = None) -> str:
         rel = str(target.relative_to(self.root)).replace("\\", "/")
         st = target.stat()
-        sha = digest(target.read_bytes() if raw is None else raw)
+        sha = file_digest(target) if raw is None else digest(raw)
         self._digest_cache[rel] = (st.st_mtime_ns, st.st_size, sha)
         return sha
 
@@ -116,14 +108,12 @@ class Workspace:
         result = {}
         for p in self.files():
             st = p.stat()
-            if st.st_size > 2_000_000:
-                continue
             rel = str(p.relative_to(self.root)).replace("\\", "/")
             cached = self._digest_cache.get(rel) if use_cache else None
             if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
                 sha = cached[2]
             else:
-                sha = digest(p.read_bytes())
+                sha = file_digest(p)
                 self._digest_cache[rel] = (st.st_mtime_ns, st.st_size, sha)
             result[rel] = sha
         for stale in list(self._digest_cache):

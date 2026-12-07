@@ -243,6 +243,30 @@ class Store:
             raise ValueError(f"会话不存在：{sid}")
         return {**dict(row), "estimated": bool(row["estimated"])}
 
+    def sandbox_config(self, sid: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT data FROM events WHERE session_id=? AND kind='sandbox_config' ORDER BY id DESC LIMIT 1",
+            (sid,)).fetchone()
+        if row:
+            return json.loads(row["data"])
+        # Older sessions recorded the execution mode only in command results.
+        rows = self.db.execute(
+            "SELECT data FROM events WHERE session_id=? AND kind='tool_finished' ORDER BY id DESC", (sid,))
+        for event in rows:
+            data = json.loads(event["data"])
+            if data.get("name") not in {"run_tests", "bash"}:
+                continue
+            result = data["result"]
+            if result.get("truncated") and result.get("artifact_id"):
+                try:
+                    result = json.loads(self.read_artifact(sid, result["artifact_id"]))
+                except ValueError:
+                    continue
+            mode = result.get("output", {}).get("sandbox")
+            if mode in {"local", "docker"}:
+                return {"mode": mode}
+        return None
+
     def repair_pending(self, sid: str):
         """Never replay an uncertain side effect after an interrupted process."""
         events = self.events(sid, expand=False)
@@ -353,7 +377,7 @@ class Store:
             "from_event_id": selected[-1]["id"],
             "label": label.strip(),
         })
-        copy_kinds = {"baseline", "message", "skill_loaded", "skill_injected",
+        copy_kinds = {"baseline", "message", "skill_loaded", "skill_injected", "sandbox_config",
                       "compact_checkpoint", "checkpoint", "verification", "tool_started", "tool_finished"}
         for event in selected:
             kind, data = event["kind"], event["data"]

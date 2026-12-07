@@ -503,11 +503,12 @@ class RuntimeTests(unittest.TestCase):
         (self.root / "tests" / "test_ok.py").write_text(
             "import unittest\nclass T(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n",
             encoding="utf-8")
-        file = self.root / "a.py"
+        file = self.root / "large_data.txt"
+        file.write_bytes(b"a" * 2_000_001)
 
         def finish(messages, tools):
             stat = file.stat()
-            file.write_bytes(b"x = 2\n")
+            file.write_bytes(b"b" * 2_000_001)
             os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
             return DemoModel.text("完成")
 
@@ -515,6 +516,7 @@ class RuntimeTests(unittest.TestCase):
                             DemoModel.call("run_tests", {}), finish)
         result = self.agent(model).run("实现功能")
         self.assertEqual((result.status, result.verification), ("unverified", "stale"))
+        self.assertIn("large_data.txt", result.changed_files)
 
     def test_budget_is_shared_with_readonly_child(self):
         model = ScriptModel(DemoModel.call("delegate", {"task": "列出文件"}),

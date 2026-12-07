@@ -8,13 +8,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from codeharness.cli import isolated_workspace, load_env, main, model_connection
 from codeharness.demo import DemoModel, create_demo
-from codeharness.models import ChatModel, ModelError
+from codeharness.models import AnthropicModel, ChatModel, ModelError
 from codeharness.store import Store
 
 
@@ -22,13 +23,24 @@ PROJECT = Path(__file__).resolve().parents[1]
 
 
 @contextmanager
-def server_for(respond):
+def server_for(respond, *, stream=False):
     if os.environ.get("CODEHARNESS_SKIP_LOOPBACK") == "1":
         raise unittest.SkipTest("当前环境明确禁止本地回环连接；使用模拟传输测试覆盖协议逻辑")
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             status, response = respond(self.path, self.headers, payload)
+            if stream:
+                self.send_response(status)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    for chunk in response:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except ConnectionError:
+                    pass
+                return
             encoded = json.dumps(response, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -56,6 +68,20 @@ def completion(message, reason="stop"):
 
 
 class TransportTests(unittest.TestCase):
+    def test_streaming_deadline_stops_both_protocols_even_with_heartbeats(self):
+        def heartbeats():
+            for _ in range(20):
+                yield b": keep-alive\n\n"
+                time.sleep(0.06)
+
+        with server_for(lambda *_: (200, heartbeats()), stream=True) as base_url:
+            for protocol in (ChatModel, AnthropicModel):
+                with self.subTest(protocol=protocol.__name__):
+                    model = protocol("mock", base_url, "local-test")
+                    with self.assertRaisesRegex(ModelError, "超时"):
+                        model.complete([{"role": "user", "content": "test"}], [], 100,
+                                       timeout=0.35, on_delta=lambda *_: None)
+
     def test_mock_transport_preserves_reasoning_and_remaining_timeout(self):
         message = DemoModel.call("list_files", {}).message
         message["reasoning_content"] = "fixture reasoning"

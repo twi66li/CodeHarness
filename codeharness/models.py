@@ -1,9 +1,13 @@
 """The runtime depends on this one model interface, not a provider SDK."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
+import socket
+from threading import Timer
+import time
 from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -59,6 +63,34 @@ def retry_delay(value: str | None) -> float | None:
         return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+@contextmanager
+def response_deadline(response, deadline: float):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("模型响应超过请求时限")
+
+    # urllib's socket timeout measures inactivity. Shut down the response at the wall-clock deadline.
+    connection = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    timer = None
+    if connection is not None:
+        def interrupt():
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = Timer(remaining, interrupt)
+        timer.daemon = True
+        timer.start()
+    try:
+        yield
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("模型响应超过请求时限")
 
 
 @dataclass
@@ -217,8 +249,10 @@ class ChatModel:
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
         )
+        request_timeout = min(self.timeout, timeout) if timeout is not None else self.timeout
+        deadline = time.monotonic() + request_timeout
         try:
-            with urlopen(request, timeout=min(self.timeout, timeout) if timeout is not None else self.timeout) as response:
+            with urlopen(request, timeout=request_timeout) as response, response_deadline(response, deadline):
                 if on_delta is not None:
                     message, finish_reason, usage = self._read_stream(response, on_delta)
                 else:
@@ -226,7 +260,8 @@ class ChatModel:
         except HTTPError as exc:
             # Provider bodies and URLs can contain credentials; only extract a safe ASCII error tag.
             try:
-                body = exc.read(4096) if exc.fp is not None else b""
+                with response_deadline(exc.fp, deadline):
+                    body = exc.read(4096) if exc.fp is not None else b""
                 tag = safe_error_tag(body, self.api_key)
             except (OSError, AttributeError):
                 tag = ""
@@ -460,15 +495,18 @@ class AnthropicModel:
                 "anthropic-version": self.ANTHROPIC_VERSION,
             },
         )
+        request_timeout = min(self.timeout, timeout) if timeout is not None else self.timeout
+        deadline = time.monotonic() + request_timeout
         try:
-            with urlopen(request, timeout=min(self.timeout, timeout) if timeout is not None else self.timeout) as response:
+            with urlopen(request, timeout=request_timeout) as response, response_deadline(response, deadline):
                 if on_delta is not None:
                     text_parts, reasoning_parts, tool_uses, stop_reason, usage = self._read_stream(response, on_delta)
                 else:
                     data = json.load(response)
         except HTTPError as exc:
             try:
-                body = exc.read(4096) if exc.fp is not None else b""
+                with response_deadline(exc.fp, deadline):
+                    body = exc.read(4096) if exc.fp is not None else b""
                 tag = safe_error_tag(body, self.api_key)
             except (OSError, AttributeError):
                 tag = ""

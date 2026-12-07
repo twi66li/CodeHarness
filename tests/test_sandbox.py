@@ -12,7 +12,7 @@ from codeharness.cli import main, trace_timeline
 from codeharness.demo import DemoModel
 from codeharness.models import ModelError
 from codeharness.runtime import Agent, Limits
-from codeharness.sandbox import DockerExecutor
+from codeharness.sandbox import DockerExecutor, ExecResult
 from codeharness.store import Store
 from codeharness.tools import Policy, Registry, ToolError, Workspace, register_workspace_tools
 
@@ -124,6 +124,29 @@ class DockerSandboxTests(unittest.TestCase):
                 with self.assertRaisesRegex(ToolError, "docker"):
                     registry.invoke("bash", {"command": "echo hi"})
 
+    def test_container_mount_is_filtered_and_only_work_files_are_synchronized(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "input.txt").write_text("before", encoding="utf-8")
+            (root / ".env").write_text("local config marker", encoding="utf-8")
+            (root / "settings.txt").write_text("custom config marker", encoding="utf-8")
+            (root / "state.db").write_text("state marker", encoding="utf-8")
+            (root / "state.db-wal").write_text("journal marker", encoding="utf-8")
+            executor = DockerExecutor(excluded_paths=(root / "settings.txt",))
+            executor.exclude_store(root / "state.db")
+
+            def run(_argv, staged, _env, _timeout, _pass_env):
+                self.assertNotEqual(staged, root)
+                self.assertEqual({file.name for file in staged.iterdir()}, {"input.txt"})
+                (staged / "input.txt").write_text("changed", encoding="utf-8")
+                (staged / "output.txt").write_text("result", encoding="utf-8")
+                return ExecResult(0, "ok")
+
+            with patch.object(executor, "_run_container", side_effect=run):
+                self.assertEqual(executor.run_shell("echo ok", root, {}, 30).exit_code, 0)
+            self.assertEqual((root / "input.txt").read_text(encoding="utf-8"), "changed")
+            self.assertEqual((root / "output.txt").read_text(encoding="utf-8"), "result")
+
     def test_cli_accepts_sandbox_flags_and_passes_docker_executor(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -146,6 +169,31 @@ class DockerSandboxTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIsInstance(captured["executor"], DockerExecutor)
             self.assertEqual(captured["executor"].image, "python:3.11-slim")
+
+    def test_cli_resume_and_fork_keep_the_container_configuration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            config = root / "gateway.conf"
+            config.write_text("CODEHARNESS_MODEL=offline\n", encoding="utf-8")
+            database = root / ".codeharness" / "state.sqlite3"
+            common = ["--workspace", str(root), "--model", "offline", "--json"]
+            with patch("codeharness.cli.build_model", side_effect=lambda *a, **kw: ScriptModel(DemoModel.text("ok"))):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(main(["run", "开始", *common, "--sandbox", "docker",
+                                            "--sandbox-image", "python:3.11-slim", "--env-file", str(config)]), 0)
+                original = json.loads(output.getvalue())["session_id"]
+                store = Store(database)
+                try:
+                    fork = store.fork(original)
+                finally:
+                    store.close()
+
+                with patch("codeharness.cli.Agent", wraps=Agent) as agent, redirect_stdout(StringIO()):
+                    self.assertEqual(main(["resume", fork, *common]), 0)
+                executor = agent.call_args.kwargs["executor"]
+                self.assertIsInstance(executor, DockerExecutor)
+                self.assertEqual(executor.image, "python:3.11-slim")
+                self.assertIn(config, executor.excluded_paths)
 
 
 class ObservabilityTraceTests(unittest.TestCase):
