@@ -1,6 +1,8 @@
 """Real open-source GitHub Issue/PR benchmark (Fix with F2P/P2P + Review with LLM-as-a-Judge)."""
 
 import argparse
+from contextlib import contextmanager
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -12,13 +14,16 @@ import time
 import uuid
 
 from .cli import build_model, load_env
-from .models import Model
+from .models import Model, ModelError
 from .runtime import Agent, Limits
 from .store import Store
-from .tools import Policy
+from .tokens import estimate_json
+from .tools import Policy, test_subprocess_env
 
 TASKS_FILE = Path(__file__).with_name("eval_oss_tasks.json")
 PYTEST_NODE_RE = re.compile(r"^(\S+::\S+.*?)\s+(PASSED|FAILED|ERROR)\b")
+SOURCE_PATHSPEC = ":(glob)src/**/*.py"
+SCORING_VERSION = 2
 
 REVIEW_PROMPT = """请以资深代码审查专家的身份，审查下面这个真实开源 PR 的代码变更（git diff）。
 你可以在工作区只读查看相关源码以核实上下文，但**禁止修改任何文件**。
@@ -80,6 +85,18 @@ def ensure_repo(cache_dir: Path, name: str, url: str) -> Path:
     return repo
 
 
+@contextmanager
+def temporary_worktree(repo: Path, commit: str):
+    with tempfile.TemporaryDirectory() as temp:
+        workspace = Path(temp) / "repo"
+        subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(workspace), commit],
+                       cwd=repo, check=True)
+        try:
+            yield workspace
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", str(workspace)], cwd=repo, capture_output=True)
+
+
 def split_commit_patches(repo: Path, fix_commit: str) -> tuple[str, list[str], list[str], bytes, bytes]:
     full_sha = subprocess.check_output(["git", "rev-parse", fix_commit], cwd=repo, text=True).strip()
     base_sha = subprocess.check_output(["git", "rev-parse", f"{full_sha}^"], cwd=repo, text=True).strip()
@@ -110,11 +127,9 @@ def parse_pytest_nodes(stdout: str) -> tuple[list[str], list[str]]:
 
 def run_pytest(workspace: Path, test_files: list[str], python_exe: str = sys.executable,
                timeout: int = 60) -> tuple[int, list[str], list[str], str]:
-    env = dict(os.environ)
+    env = test_subprocess_env()
     src_dir = workspace / "src"
     env["PYTHONPATH"] = str(src_dir) if src_dir.is_dir() else str(workspace)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
     try:
         proc = subprocess.run(
             [python_exe, "-m", "pytest", *test_files, "-vv", "--tb=short", "-p", "no:cacheprovider"],
@@ -151,23 +166,65 @@ def extract_json_payload(text: str):
     return None
 
 
+def parse_findings(answer: str) -> list[dict] | None:
+    findings = extract_json_payload(answer)
+    if not isinstance(findings, list):
+        return None
+    for item in findings:
+        if (not isinstance(item, dict) or not all(isinstance(item.get(key), str) and item[key].strip()
+                                                  for key in ("file", "issue"))
+                or item.get("severity") not in ("high", "medium", "low")
+                or not isinstance(item.get("line"), (int, str))):
+            return None
+    return findings
+
+
+def parse_verdicts(answer: str, findings_count: int, ground_truth_count: int) -> list[dict] | None:
+    payload = extract_json_payload(answer)
+    verdicts = payload.get("verdicts") if isinstance(payload, dict) else None
+    if not isinstance(verdicts, list) or len(verdicts) != findings_count:
+        return None
+    seen = set()
+    for verdict in verdicts:
+        if not isinstance(verdict, dict):
+            return None
+        index = verdict.get("finding_index")
+        matched = verdict.get("matched_gt_index")
+        positive = verdict.get("is_true_positive")
+        if (type(index) is not int or not 0 <= index < findings_count or index in seen
+                or type(positive) is not bool or "matched_gt_index" not in verdict
+                or (matched is not None and (not positive or type(matched) is not int
+                                             or not 0 <= matched < ground_truth_count))):
+            return None
+        seen.add(index)
+    return verdicts
+
+
 def compute_review_metrics(cases: list[dict]) -> dict:
-    total_findings = sum(len(c.get("findings", [])) for c in cases)
-    total_tp = sum(c.get("true_positives", 0) for c in cases)
-    total_gt = sum(len(c.get("ground_truth", [])) for c in cases)
-    total_gt_hit = sum(c.get("gt_hits", 0) for c in cases)
+    completed = [c for c in cases if c.get("review_status", "completed") == "completed"]
+    scored = [c for c in completed if c.get("judge_status", "scored") in ("scored", "not_needed")]
+    total_findings = sum(len(c.get("findings", [])) for c in scored)
+    total_tp = sum(c.get("true_positives", 0) for c in scored)
+    total_gt = sum(len(c.get("ground_truth", [])) for c in scored)
+    total_gt_all = sum(len(c.get("ground_truth", [])) for c in cases)
+    total_gt_hit = sum(c.get("gt_hits", 0) for c in scored)
     precision = total_tp / total_findings if total_findings else 0.0
     recall = total_gt_hit / total_gt if total_gt else 0.0
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
     return {
         "tasks": len(cases),
+        "scored_tasks": len(scored),
+        "review_failures": len(cases) - len(completed),
+        "judge_failures": len(completed) - len(scored),
         "total_findings": total_findings,
         "true_positives": total_tp,
         "false_positives": total_findings - total_tp,
         "total_ground_truth": total_gt,
+        "total_ground_truth_all": total_gt_all,
         "ground_truth_hits": total_gt_hit,
         "precision": round(precision, 4),
         "recall": round(recall, 4),
+        "end_to_end_recall": round(total_gt_hit / total_gt_all, 4) if total_gt_all else 0.0,
         "f1": round(f1, 4),
     }
 
@@ -181,23 +238,18 @@ def validate_manifest(manifest: dict, cache_dir: Path, python_exe: str = sys.exe
             continue
         repo = repos[task["repo"]]
         base_sha, src_files, test_files, test_patch, gold_patch = split_commit_patches(repo, task["fix_commit"])
-        with tempfile.TemporaryDirectory() as td:
-            wt = Path(td) / "wt"
-            subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(wt), base_sha], cwd=repo, check=True)
-            try:
-                subprocess.run(["git", "apply", "--whitespace=nowarn"], input=test_patch, cwd=wt, check=True)
-                _, p1, f1, _ = run_pytest(wt, test_files, python_exe=python_exe)
-                subprocess.run(["git", "apply", "--whitespace=nowarn"], input=gold_patch, cwd=wt, check=True)
-                rc2, p2, f2, tail = run_pytest(wt, test_files, python_exe=python_exe)
-                valid = bool(f1) and not f2 and rc2 == 0 and set(f1).issubset(p2) and set(p1).issubset(p2)
-                fix_results.append({
-                    "id": task["id"], "repo": task["repo"], "valid": valid,
-                    "fail_to_pass": len(f1), "pass_to_pass": len(p1),
-                    "after_passed": len(p2), "after_failed": len(f2),
-                    "error": "" if valid else tail[-500:],
-                })
-            finally:
-                subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, capture_output=True)
+        with temporary_worktree(repo, base_sha) as wt:
+            subprocess.run(["git", "apply", "--whitespace=nowarn"], input=test_patch, cwd=wt, check=True)
+            _, p1, f1, _ = run_pytest(wt, test_files, python_exe=python_exe)
+            subprocess.run(["git", "apply", "--whitespace=nowarn"], input=gold_patch, cwd=wt, check=True)
+            rc2, p2, f2, tail = run_pytest(wt, test_files, python_exe=python_exe)
+            valid = bool(f1) and not f2 and rc2 == 0 and set(f1).issubset(p2) and set(p1).issubset(p2)
+            fix_results.append({
+                "id": task["id"], "repo": task["repo"], "valid": valid,
+                "fail_to_pass": len(f1), "pass_to_pass": len(p1),
+                "after_passed": len(p2), "after_failed": len(f2),
+                "error": "" if valid else tail[-500:],
+            })
 
     review_results = []
     for task in manifest["review_tasks"]:
@@ -230,17 +282,12 @@ def validate_manifest(manifest: dict, cache_dir: Path, python_exe: str = sys.exe
 def evaluate_fix_task(task: dict, repo: Path, model: Model, case_dir: Path, *,
                       limits: Limits, python_exe: str, tool_profile: str,
                       enable_bash: bool) -> dict:
-    base_sha, src_files, test_files, test_patch, _ = split_commit_patches(repo, task["fix_commit"])
+    base_sha, _, test_files, test_patch, _ = split_commit_patches(repo, task["fix_commit"])
     case_dir.mkdir(parents=True, exist_ok=True)
     # 1. Measure baseline F2P and P2P in a throwaway worktree so test_patch never leaks into Agent's workspace.
-    with tempfile.TemporaryDirectory() as td:
-        probe = Path(td) / "probe"
-        subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(probe), base_sha], cwd=repo, check=True)
-        try:
-            subprocess.run(["git", "apply", "--whitespace=nowarn"], input=test_patch, cwd=probe, check=True)
-            _, baseline_p2p, baseline_f2p, _ = run_pytest(probe, test_files, python_exe=python_exe)
-        finally:
-            subprocess.run(["git", "worktree", "remove", "--force", str(probe)], cwd=repo, capture_output=True)
+    with temporary_worktree(repo, base_sha) as probe:
+        subprocess.run(["git", "apply", "--whitespace=nowarn"], input=test_patch, cwd=probe, check=True)
+        baseline_rc, baseline_p2p, baseline_f2p, _ = run_pytest(probe, test_files, python_exe=python_exe)
 
     wt = (case_dir / "repo").resolve()
     subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(wt), base_sha], cwd=repo, check=True)
@@ -268,19 +315,24 @@ def evaluate_fix_task(task: dict, repo: Path, model: Model, case_dir: Path, *,
         seconds = round(time.monotonic() - started, 3)
 
         agent_diff = subprocess.check_output(
-            ["git", "diff", "HEAD"], cwd=wt, text=True, encoding="utf-8", errors="replace"
+            ["git", "diff", "--no-ext-diff", "--no-textconv", base_sha],
+            cwd=wt, text=True, encoding="utf-8", errors="replace"
         )
-        # Apply hidden test_patch externally and evaluate F2P + P2P.
-        apply_proc = subprocess.run(["git", "apply", "--whitespace=nowarn"], input=test_patch, cwd=wt, capture_output=True)
-        if apply_proc.returncode != 0:
-            # If agent edited the same test file, restore test files to base before applying hidden test_patch.
-            subprocess.run(["git", "checkout", "HEAD", "--", *test_files], cwd=wt, check=True)
-            subprocess.run(["git", "apply", "--whitespace=nowarn"], input=test_patch, cwd=wt, check=True)
-        rc, after_passed, after_failed, tail = run_pytest(wt, test_files, python_exe=python_exe)
+        # Include new source files while keeping agent changes to tests and pytest config out of acceptance.
+        subprocess.run(["git", "add", "-A", "--", SOURCE_PATHSPEC], cwd=wt, check=True)
+        source_diff = ["git", "diff", "--no-ext-diff", "--no-textconv", "--cached", base_sha]
+        source_patch = subprocess.check_output([*source_diff, "--binary", "--", SOURCE_PATHSPEC], cwd=wt)
+        evaluated_files = subprocess.check_output([*source_diff, "--name-only", "-z", "--", SOURCE_PATHSPEC], cwd=wt)
+        with temporary_worktree(repo, base_sha) as acceptance:
+            if source_patch:
+                subprocess.run(["git", "apply", "--whitespace=nowarn"], input=source_patch, cwd=acceptance, check=True)
+            subprocess.run(["git", "apply", "--whitespace=nowarn"], input=test_patch, cwd=acceptance, check=True)
+            rc, after_passed, after_failed, tail = run_pytest(acceptance, test_files, python_exe=python_exe)
         passed_set = set(after_passed)
         f2p_passed = [n for n in baseline_f2p if n in passed_set]
         p2p_passed = [n for n in baseline_p2p if n in passed_set]
-        resolved = bool(baseline_f2p) and len(f2p_passed) == len(baseline_f2p) and len(p2p_passed) == len(baseline_p2p) and not after_failed and rc == 0
+        resolved = (baseline_rc == 1 and bool(baseline_f2p) and len(f2p_passed) == len(baseline_f2p)
+                    and len(p2p_passed) == len(baseline_p2p) and not after_failed and rc == 0)
         return {
             "id": task["id"],
             "repo": task["repo"],
@@ -294,6 +346,7 @@ def evaluate_fix_task(task: dict, repo: Path, model: Model, case_dir: Path, *,
             "pass_to_pass_total": len(baseline_p2p),
             "after_failed": after_failed[:20],
             "changed_files": res.changed_files,
+            "evaluated_source_files": [os.fsdecode(path) for path in evaluated_files.split(b"\0") if path],
             "diff_lines": len(agent_diff.splitlines()),
             "usage": res.usage,
             "seconds": seconds,
@@ -309,25 +362,6 @@ def evaluate_fix_task(task: dict, repo: Path, model: Model, case_dir: Path, *,
         subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, capture_output=True)
 
 
-def _complete_with_retry(model: Model, messages: list[dict], max_tokens: int, *, attempts: int = 3):
-    from .models import ModelError
-    curr_tokens = max_tokens
-    use_stream = bool(getattr(model, "supports_stream", False))
-    for attempt in range(1, attempts + 1):
-        try:
-            if use_stream:
-                return model.complete(messages, [], curr_tokens, timeout=90, on_delta=lambda _k, _c: None)
-            return model.complete(messages, [], curr_tokens, timeout=90)
-        except ModelError as exc:
-            if exc.truncated and curr_tokens < 8192 and attempt < attempts:
-                curr_tokens = min(curr_tokens * 2, 8192)
-                continue
-            if not exc.retryable or attempt >= attempts:
-                raise
-            delay = exc.retry_after if exc.retry_after is not None else 2.0 * (2 ** (attempt - 1))
-            time.sleep(min(delay, 10.0))
-
-
 def evaluate_review_task(task: dict, repo: Path, reviewer_model: Model, judge_model: Model,
                          case_dir: Path, *, limits: Limits) -> dict:
     full_sha = subprocess.check_output(["git", "rev-parse", task["pr_commit"]], cwd=repo, text=True).strip()
@@ -340,25 +374,59 @@ def evaluate_review_task(task: dict, repo: Path, reviewer_model: Model, judge_mo
     subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(wt), full_sha], cwd=repo, check=True)
     store = Store(case_dir / "state.sqlite3")
     try:
-        prompt = (
-            f"{REVIEW_PROMPT}\n"
-            f"仓库：{task['repo']}\n"
-            f"PR 标题：{task['title']}\n\n"
-            f"PR Diff：\n```diff\n{diff_text[:18000]}\n```"
-        )
+        diff_block = f"PR Diff：\n```diff\n{diff_text}\n```"
+        task_context = f"仓库：{task['repo']}\nPR 标题：{task['title']}\n\n{diff_block}"
+        prompt = f"{REVIEW_PROMPT}\n{task_context}"
+        ground_truth = task["ground_truth"]
+        # Both the tool-free wrap-up and the judge need room to read the full diff.
+        stage_reserve = estimate_json([task_context, JUDGE_PROMPT, ground_truth]) + limits.output_tokens
+        exploration_limits = replace(limits, max_requests=max(1, limits.max_requests - 2),
+                                     max_tokens=max(1, limits.max_tokens // 2, limits.max_tokens - 2 * stage_reserve))
         started = time.monotonic()
-        agent = Agent(reviewer_model, wt, store, Policy(readonly=True), limits,
+        deadline = started + limits.max_seconds
+        agent = Agent(reviewer_model, wt, store, Policy(readonly=True), exploration_limits,
                       enable_delegate=False, enable_bash=False, tool_profile="default")
         try:
-            res = agent.run(prompt, readonly=False)
+            res = agent.run(prompt, readonly=True, deadline=deadline)
         finally:
             agent.close()
 
-        answer_text = res.answer
-        finalize_usage = {"input_tokens": 0, "output_tokens": 0}
-        # Budget-aware wrap-up: distill collected tool evidence into a clean tool-free request
-        # (no tool_calls/tool roles in messages when tools=[], avoiding provider 400/502 errors).
-        if res.status == "budget_exhausted" or extract_json_payload(answer_text) is None:
+        reviewer_usage = dict(res.usage)
+        judge_usage = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
+
+        def complete_stage(model, messages, usage, *, reserve=0):
+            input_estimate = estimate_json([messages, []])
+            used_tokens = sum(item["input_tokens"] + item["output_tokens"] for item in (reviewer_usage, judge_usage))
+            available = limits.max_tokens - used_tokens - input_estimate
+            if available - reserve >= min(256, limits.output_tokens):
+                available -= reserve
+            output_tokens = min(limits.output_tokens, available)
+            if reviewer_usage["requests"] + judge_usage["requests"] >= limits.max_requests or output_tokens <= 0:
+                return None, "budget_exhausted"
+            seconds_left = deadline - time.monotonic()
+            if seconds_left <= 0:
+                return None, "timeout"
+
+            usage["requests"] += 1
+            kwargs = {"on_delta": lambda _kind, _text: None} if getattr(model, "supports_stream", False) else {}
+            try:
+                reply = model.complete(messages, [], output_tokens, timeout=min(90, seconds_left), **kwargs)
+            except ModelError as exc:
+                if exc.usage is not None or exc.consume_output_budget:
+                    input_used, output_used = exc.usage or (input_estimate, output_tokens)
+                    usage["input_tokens"] += input_used
+                    usage["output_tokens"] += output_used
+                if time.monotonic() >= deadline:
+                    return None, "timeout"
+                return None, "truncated" if exc.truncated else "model_error"
+            usage["input_tokens"] += reply.input_tokens
+            usage["output_tokens"] += reply.output_tokens
+            return reply.message.get("content", ""), "completed"
+
+        findings = parse_findings(res.answer) if res.status == "completed" else None
+        review_status = "invalid_output" if res.status == "completed" and findings is None else res.status
+        finalize_status = "not_needed"
+        if findings is None and res.status in ("completed", "budget_exhausted", "error"):
             evidence_parts = []
             for ev in store.events(res.session_id, expand=False):
                 if ev["kind"] == "tool_finished":
@@ -367,89 +435,50 @@ def evaluate_review_task(task: dict, repo: Path, reviewer_model: Model, judge_mo
                         snippet = json.dumps(data["result"], ensure_ascii=False)[:1200]
                         evidence_parts.append(f"[{data['name']}] {snippet}")
             evidence_text = "\n\n".join(evidence_parts[-4:])[:4000]
-            from .models import ModelError
-            wrap = None
-            for diff_cap, ev_cap in ((5000, 2500), (2500, 0)):
-                ev_part = f"\n\n已读取的源码上下文：\n{evidence_text[:ev_cap]}" if ev_cap and evidence_text else ""
-                wrap_messages = [
-                    {"role": "system", "content": (
-                        "你是资深代码审查专家。探索阶段已结束，请不要调用工具。"
-                        "请基于给定的 PR Diff 和已读取的源码证据，直接输出结构化 JSON 数组报告所有高置信度的逻辑缺陷、边界漏洞、异常处理问题或兼容性风险。"
-                        "格式：[{\"file\": \"...\", \"line\": \"...\", \"severity\": \"high|medium|low\", \"issue\": \"...\"}]。"
-                    )},
-                    {"role": "user", "content": (
-                        f"仓库：{task['repo']}\nPR 标题：{task['title']}\n\n"
-                        f"PR Diff：\n```diff\n{diff_text[:diff_cap]}\n```"
-                        f"{ev_part}\n\n"
-                        "请严格只输出一个 JSON 数组代码块。"
-                    )},
-                ]
-                try:
-                    wrap = _complete_with_retry(reviewer_model, wrap_messages, 4096, attempts=3)
-                    break
-                except ModelError as exc:
-                    print(f"    [wrap retry diff={diff_cap}] {exc}", flush=True)
-                    if ev_cap == 0:
-                        wrap = None
-            if wrap is not None:
-                answer_text = wrap.message.get("content", "") or answer_text
-                finalize_usage = {"input_tokens": wrap.input_tokens, "output_tokens": wrap.output_tokens}
+            wrap_messages = [
+                {"role": "system", "content": (
+                    "根据完整 PR Diff 和已有的源码证据审查，只报告有代码依据的缺陷。"
+                    '请只输出 JSON 数组，字段为 file、line、severity（high、medium 或 low）、issue。'
+                    "确认无发现时输出 []。"
+                )},
+                {"role": "user", "content": f"{task_context}\n\n已读源码证据：\n{evidence_text}"},
+            ]
+            answer, finalize_status = complete_stage(reviewer_model, wrap_messages, reviewer_usage, reserve=stage_reserve)
+            if answer is not None:
+                findings = parse_findings(answer)
+                review_status = finalize_status = "completed" if findings is not None else "invalid_output"
 
-        seconds = round(time.monotonic() - started, 3)
-
-        parsed = extract_json_payload(answer_text)
-        findings = [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
-
-        judge_usage = {"input_tokens": 0, "output_tokens": 0}
-        verdicts = []
+        judge_status = "skipped" if findings is None else "not_needed"
+        verdicts = None
         if findings:
-            from .models import ModelError
-            judge_reply = None
-            for diff_cap in (4000, 1200, 0):
-                diff_part = f"\n\nPR Diff 节选：\n```diff\n{diff_text[:diff_cap]}\n```" if diff_cap else ""
-                judge_user = (
-                    f"PR 标题：{task['title']}\n\n"
-                    f"Ground Truth 真实缺陷：\n{json.dumps(task['ground_truth'], ensure_ascii=False, indent=2)}\n\n"
-                    f"Agent 审查 Findings：\n{json.dumps(findings, ensure_ascii=False, indent=2)}"
-                    f"{diff_part}"
-                )
-                try:
-                    judge_reply = _complete_with_retry(
-                        judge_model,
-                        [{"role": "system", "content": JUDGE_PROMPT}, {"role": "user", "content": judge_user}],
-                        2048, attempts=3,
-                    )
-                    break
-                except ModelError:
-                    if diff_cap == 0:
-                        raise
-            judge_usage = {"input_tokens": judge_reply.input_tokens, "output_tokens": judge_reply.output_tokens}
-            judge_json = extract_json_payload(judge_reply.message.get("content", ""))
-            if isinstance(judge_json, dict) and isinstance(judge_json.get("verdicts"), list):
-                verdicts = [v for v in judge_json["verdicts"] if isinstance(v, dict)]
+            judge_user = (f"{task_context}\n\nGround Truth 真实缺陷：\n{json.dumps(ground_truth, ensure_ascii=False)}\n\n"
+                          f"Agent 审查 Findings：\n{json.dumps(findings, ensure_ascii=False)}")
+            judge_messages = [{"role": "system", "content": JUDGE_PROMPT}, {"role": "user", "content": judge_user}]
+            answer, judge_status = complete_stage(judge_model, judge_messages, judge_usage)
+            if answer is not None:
+                verdicts = parse_verdicts(answer, len(findings), len(ground_truth))
+                judge_status = "scored" if verdicts is not None else "invalid_output"
 
-        tp_indices = {v.get("finding_index") for v in verdicts if v.get("is_true_positive")}
-        gt_hits = {
-            v.get("matched_gt_index") for v in verdicts
-            if v.get("is_true_positive") and isinstance(v.get("matched_gt_index"), int)
-            and 0 <= v["matched_gt_index"] < len(task["ground_truth"])
-        }
-        merged_usage = dict(res.usage)
-        merged_usage["input_tokens"] = merged_usage.get("input_tokens", 0) + finalize_usage["input_tokens"]
-        merged_usage["output_tokens"] = merged_usage.get("output_tokens", 0) + finalize_usage["output_tokens"]
+        positives = [v for v in verdicts or [] if v["is_true_positive"]]
+        gt_hits = {v["matched_gt_index"] for v in positives if v["matched_gt_index"] is not None}
         return {
             "id": task["id"],
             "repo": task["repo"],
             "pr_commit": task["pr_commit"],
             "agent_status": res.status,
-            "findings": findings,
-            "ground_truth": task["ground_truth"],
-            "verdicts": verdicts,
-            "true_positives": len([i for i in tp_indices if isinstance(i, int) and 0 <= i < len(findings)]),
+            "review_status": review_status,
+            "finalize_status": finalize_status,
+            "judge_status": judge_status,
+            "diff_chars": len(diff_text),
+            "diff_lines": len(diff_text.splitlines()),
+            "findings": findings or [],
+            "ground_truth": ground_truth,
+            "verdicts": verdicts or [],
+            "true_positives": len(positives),
             "gt_hits": len(gt_hits),
-            "usage": merged_usage,
+            "usage": reviewer_usage,
             "judge_usage": judge_usage,
-            "seconds": seconds,
+            "seconds": round(time.monotonic() - started, 3),
             "session_id": res.session_id,
         }
     finally:
@@ -503,12 +532,14 @@ def main(argv: list[str] | None = None) -> int:
     report_path = out_dir / "report.json"
     if report_path.is_file():
         report = json.loads(report_path.read_text(encoding="utf-8"))
+        if report.get("scoring_version") != SCORING_VERSION:
+            p.error("现有报告使用旧评测口径，请指定新的 --output 目录")
         report["mode"] = args.mode
         report.setdefault("fix_cases", [])
         report.setdefault("review_cases", [])
         spent_tokens = int(report.get("spent_tokens", 0))
     else:
-        report = {"mode": args.mode, "model": model.name, "judge_model": judge_model.name,
+        report = {"mode": args.mode, "scoring_version": SCORING_VERSION, "model": model.name, "judge_model": judge_model.name,
                   "tool_profile": args.tool_profile, "enable_bash": args.enable_bash,
                   "total_tokens_budget": args.total_tokens, "fix_cases": [], "review_cases": []}
         spent_tokens = 0
@@ -555,7 +586,7 @@ def main(argv: list[str] | None = None) -> int:
             report["spent_tokens"] = spent_tokens
             print(f"  -> findings={len(row['findings'])} TP={row['true_positives']} "
                   f"GT_hit={row['gt_hits']}/{len(row['ground_truth'])} "
-                  f"tok={row['usage']['input_tokens']+row['usage']['output_tokens']} ({row['seconds']}s)", flush=True)
+                  f"status={row['review_status']}/{row['judge_status']} ({row['seconds']}s)", flush=True)
             report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     report["spent_tokens"] = spent_tokens
