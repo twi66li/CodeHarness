@@ -98,6 +98,20 @@ class PluginTests(unittest.TestCase):
         with closing(Agent(self.model, self.root, self.db, Policy(), plugin_center=self.center)) as agent:
             self.assertNotIn(ADD, agent.tool_names())
 
+    def test_revocation_reaches_existing_tools_and_survives_other_settings_changes(self):
+        self.authorize()
+        with closing(Store(self.db.path)) as db, closing(self.agent(self.db)) as agent:
+            other = PluginCenter(db, self.root, [], self.servers, memory=True, execute=True)
+            registry = agent._registry("main", Context(self.root), False, time.monotonic() + 5)
+            self.assertIn(ADD, registry.tools)
+            other.change(db, {"action": "grant", "key": "demo", "tool": "add", "enabled": False})
+            self.change("switch", key="plan", enabled=False)
+            self.assertFalse(other.enabled("plan"))
+            self.assertNotIn(ADD, agent.tool_names())
+            with patch("codeharness.mcp.subprocess.Popen") as start, self.assertRaisesRegex(ToolError, "授权"):
+                registry.invoke(ADD, {"a": 1, "b": 2})
+            start.assert_not_called()
+
     def test_config_change_invalidates_grants_and_cannot_launch_from_api(self):
         self.authorize()
         self.servers["demo"].env["NEW_VALUE"] = "changed"
