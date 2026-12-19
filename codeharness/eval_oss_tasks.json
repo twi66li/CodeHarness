@@ -135,39 +135,39 @@
     {
       "id": "review-click-deprecated-label",
       "repo": "click",
-      "pr_commit": "c040135a74180d65c97c66614f234ea89c337ceb",
+      "pr_commit": "0039359443e73ab1034c63a1f6d58aba22c0ebc8",
       "fix_commit": "82f377c547e1867d073f02bb8f476214d07e245b",
-      "title": "Deduplicate deprecated label translation",
+      "title": "Add missing space between option help text and deprecation label (#3423)",
       "ground_truth": [
         {
           "file": "src/click/core.py",
-          "issue": "When appending the deprecated label to `help` (when `help` is empty vs non-empty), the refactored formatting introduces leading/extra whitespace or misformats the deprecated label when `help` is empty or `None`."
+          "issue": "Option(deprecated=True, help='') now prepends a space to the label because the separator is added even for an empty string. None already takes the label-only branch."
         }
       ]
     },
     {
       "id": "review-click-double-bracket",
       "repo": "click",
-      "pr_commit": "ddede2147c9370ab8275f81db4826b6895d2e7dc",
+      "pr_commit": "16f720d74eea3a811f73dc9cf6ef0a5a9294cac6",
       "fix_commit": "762c97eef7c1b3779678992f26a553a2a8c80793",
-      "title": "Parameter typing improvements (#2805)",
+      "title": "Argument.make_metavar() defaults to type metavar",
       "ground_truth": [
         {
-          "file": "src/click/core.py",
-          "issue": "In `Argument.make_metavar`, when `not self.required` and `var` is already wrapped in square brackets by types like `Choice` or `DateTime` (e.g. `[a|b]`), wrapping it again with `f'[{var}]'` produces double-bracketed output like `[[a|b]]`."
+          "file": "click/core.py",
+          "issue": "Argument.make_metavar now uses the already bracketed Choice.get_metavar result and wraps it again for optional arguments, producing [[a|b]] instead of [a|b]."
         }
       ]
     },
     {
       "id": "review-click-short-help",
       "repo": "click",
-      "pr_commit": "d48b59be391f9f9bfb41dd62db07e46519d08bfe",
-      "fix_commit": "f67c2bb6c2f055c1c7a57cd46c3697fc26a7742e",
-      "title": "Fix make_default_short_help max_length and refactor",
+      "pr_commit": "244d914364e447175549dab8c2414cdb73d86a3c",
+      "fix_commit": "d48b59be391f9f9bfb41dd62db07e46519d08bfe",
+      "title": "remove multiline marker from short help text",
       "ground_truth": [
         {
           "file": "src/click/utils.py",
-          "issue": "In `_make_default_short_help`, edge cases in abbreviation/period detection, `\\b` marker handling, or truncation length calculation cause incorrect short-help truncation (e.g. treating abbreviations like 'e.g.'/'vs.' as sentence endings, or miscomputing remaining length / empty text after `\\b`)."
+          "issue": "make_default_short_help accesses words[0] without checking whether help.split() is empty. Empty or whitespace-only help now raises IndexError instead of returning an empty string."
         }
       ]
     },
@@ -193,7 +193,7 @@
       "ground_truth": [
         {
           "file": "src/pluggy/_manager.py",
-          "issue": "Changing `PluginManager.register(None)` to raise `TypeError` is a breaking backwards-compatibility regression for downstream callers that pass `None` expecting a no-op (`return None`)."
+          "issue": "PluginManager.register(None) newly raises TypeError, breaking existing downstream callers that passed None without an exception. The later fix ignores None instead of raising."
         }
       ]
     }

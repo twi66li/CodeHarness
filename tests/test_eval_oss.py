@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
@@ -7,9 +9,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from codeharness.demo import DemoModel
-from codeharness.eval_oss import (compute_review_metrics, evaluate_fix_task, evaluate_review_task,
-                                 extract_json_payload, load_manifest, parse_pytest_nodes)
-from codeharness.models import Reply
+from codeharness.eval_oss import (candidate_diff, compute_review_metrics, evaluate_fix_task, evaluate_review_task,
+                                 extract_json_payload, load_manifest, main, parse_findings, parse_pytest_nodes)
+from codeharness.models import ModelError, Reply
 from codeharness.runtime import Limits, Result
 
 
@@ -55,10 +57,44 @@ class EvalOssTests(unittest.TestCase):
         self.assertEqual(passed, ["testing/test_a.py::test_ok"])
         self.assertEqual(failed, ["testing/test_a.py::test_bug[case-1]"])
 
-    def test_extract_json_payload_handles_fenced_and_prose_wrapped_json(self):
+    def test_extract_json_payload_requires_full_json_or_one_fenced_block(self):
         self.assertEqual(extract_json_payload('分析如下：\n```json\n[{"file": "a.py"}]\n```'), [{"file": "a.py"}])
-        self.assertEqual(extract_json_payload('Result: {"verdicts": [{"is_true_positive": true}]}'),
-                         {"verdicts": [{"is_true_positive": True}]})
+        self.assertEqual(extract_json_payload('{"verdicts": []}'), {"verdicts": []})
+        self.assertEqual(parse_findings(" [] "), [])
+        self.assertEqual(parse_findings("```\n[]\n```"), [])
+        for text in ("The old method returns [] but the PR changes its return type.",
+                     "Result: {\"verdicts\": []}", "```python\n[]\n```",
+                     "```json\n[]\n```\n```json\n[]\n```", "```json\n[]"):
+            with self.subTest(text=text):
+                self.assertIsNone(extract_json_payload(text))
+
+    def test_resume_checks_experiment_before_loading_repos(self):
+        with tempfile.TemporaryDirectory() as temp, patch("codeharness.eval_oss.load_env", return_value={}), \
+                patch("codeharness.eval_oss.ensure_repo") as repo, redirect_stdout(StringIO()):
+            out = Path(temp)
+            manifest = out / "tasks.json"
+            tasks = {"repos": {"example": "unused"}, "fix_tasks": [], "review_tasks": []}
+            manifest.write_text(json.dumps(tasks), encoding="utf-8")
+            args = ["run-fix", "--output", temp, "--manifest", str(manifest), "--model", "model-a",
+                    "--base-url", "https://example.invalid/v1"]
+            self.assertEqual(main(args), 0)
+            self.assertEqual(main(["run-review", *args[1:], "--task", "another"]), 0)
+            report = out / "report.json"
+            saved = report.read_bytes()
+            repo.reset_mock()
+            for change in (["--model", "model-b"], ["--judge-model", "judge"], ["--enable-bash"],
+                           ["--tool-profile", "pi"], ["--reasoning-effort", "low"], ["--review-tokens", "5000"],
+                           ["--base-url", "https://another.invalid/v1"], ["--provider", "anthropic"], []):
+                if not change:
+                    tasks["repos"]["example"] = "changed"
+                    manifest.write_text(json.dumps(tasks), encoding="utf-8")
+                with self.subTest(change=change), redirect_stderr(StringIO()) as err:
+                    with self.assertRaises(SystemExit) as exc:
+                        main(args + change)
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn("--output", err.getvalue())
+                    self.assertEqual(report.read_bytes(), saved)
+            repo.assert_not_called()
 
     def test_compute_review_metrics_precision_recall_f1(self):
         cases = [
@@ -109,6 +145,77 @@ class EvalOssTests(unittest.TestCase):
                                            python_exe=sys.executable, tool_profile="default", enable_bash=False)
             self.assertTrue(result["resolved"])
             self.assertEqual(result["evaluated_source_files"], ["src/example.py", "src/helper.py"])
+
+    def test_review_checks_candidates_before_grading_and_hides_ground_truth(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo, commit = fixture_repo(root, "VALUE = 2\n")
+            task = {"id": "fixture", "repo": "fixture", "pr_commit": commit, "title": "test",
+                    "ground_truth": [{"issue": "hidden_verdict"}]}
+            reviewer = Mock(spec=["name", "complete"])
+            reviewer.name = "reviewer"
+            reviewer.complete.side_effect = [DemoModel.text("x" * 2100 + "candidate_marker"), DemoModel.text("[]")]
+            judge = Mock(spec=["complete"])
+            row = evaluate_review_task(task, repo, reviewer, judge, root / "case", limits=Limits(max_requests=3))
+            verify = reviewer.complete.call_args_list[-1]
+            self.assertEqual(verify.args[1], [])
+            self.assertIn("candidate_marker", verify.args[0][-1]["content"])
+            self.assertNotIn("hidden_verdict", str(reviewer.complete.call_args_list))
+            self.assertEqual((row["review_status"], row["judge_status"]), ("completed", "not_needed"))
+            judge.complete.assert_not_called()
+            self.assertIsNone(compute_review_metrics([row])["precision"])
+
+    def test_review_verifies_each_candidate_and_grades_only_kept_items(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo, commit = fixture_repo(root, "VALUE = 2\n")
+            task = {"id": "fixture", "repo": "fixture", "pr_commit": commit, "title": "test",
+                    "ground_truth": [{"issue": "hidden_verdict"}]}
+            first = {"file": "src/example.py", "line": 1, "severity": "low", "issue": "x" * 2000 + "first"}
+            second = dict(first, issue="second_tail")
+            reviewer = Mock(spec=["name", "complete"])
+            reviewer.name = "reviewer"
+            reviewer.complete.side_effect = [DemoModel.text(json.dumps([first, second])),
+                                             DemoModel.text("DROP"), DemoModel.text("KEEP")]
+            judge = Mock(spec=["complete"])
+            judge.complete.return_value = DemoModel.text(json.dumps({"verdicts": [
+                {"finding_index": 0, "is_true_positive": True, "matched_gt_index": 0}]}))
+            row = evaluate_review_task(task, repo, reviewer, judge, root / "case", limits=Limits(max_requests=5))
+            self.assertEqual(row["decisions"], ["DROP", "KEEP"])
+            self.assertEqual(row["findings"], [second])
+            self.assertEqual(row["gt_hits"], 1)
+            self.assertNotIn("hidden_verdict", str(reviewer.complete.call_args_list))
+            final = reviewer.complete.call_args.args[0][-1]["content"]
+            self.assertIn("second_tail", final)
+            self.assertNotIn("first", final)
+            self.assertNotIn("tests/test_example.py", final)
+            self.assertNotIn("first", judge.complete.call_args.args[0][-1]["content"])
+
+    def test_candidate_diff_preserves_target_hunk(self):
+        diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+other\n@@ -9 +9,2 @@\n x\n+target\n"
+        section = candidate_diff(diff, {"file": "f", "line": 10})
+        self.assertIn("+target", section)
+        self.assertNotIn("+other", section)
+
+    def test_truncated_second_check_keeps_only_verified_issue_as_partial(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo, commit = fixture_repo(root, "VALUE = 2\n")
+            task = {"id": "fixture", "repo": "fixture", "pr_commit": commit, "title": "test",
+                    "ground_truth": [{"issue": "expected"}]}
+            item = {"file": "src/example.py", "line": 1, "severity": "low", "issue": "confirmed"}
+            reviewer = Mock(spec=["name", "complete"])
+            reviewer.name = "reviewer"
+            reviewer.complete.side_effect = [DemoModel.text(json.dumps([item, dict(item, issue="unchecked")])),
+                                             DemoModel.text("KEEP"), ModelError("cut", truncated=True, usage=(50, 60))]
+            judge = Mock(spec=["complete"])
+            judge.complete.return_value = DemoModel.text(json.dumps({"verdicts": [
+                {"finding_index": 0, "is_true_positive": True, "matched_gt_index": 0}]}))
+            row = evaluate_review_task(task, repo, reviewer, judge, root / "case", limits=Limits(max_requests=5))
+            self.assertEqual((row["review_status"], row["finalize_status"]), ("partial", "truncated"))
+            self.assertEqual(row["findings"], [item])
+            self.assertEqual(row["usage"]["requests"] + row["judge_usage"]["requests"], 4)
+            self.assertEqual(compute_review_metrics([row])["partial_reviews"], 1)
 
     def test_review_keeps_diff_tail_through_finalization_and_rejects_missing_verdicts(self):
         with tempfile.TemporaryDirectory() as temp:
