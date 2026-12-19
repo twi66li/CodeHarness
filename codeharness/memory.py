@@ -247,10 +247,12 @@ class LocalMemoryStore:
         index_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def save_long(self, category: str, title: str, content: str) -> dict:
-        clean_title = title.strip().replace("\n", " ")[:120]
+        clean_title = " ".join(title.strip().splitlines())[:120]
         clean_content = content.strip()
         if not clean_title or not clean_content:
             raise ValueError("长期记忆标题和内容不能为空")
+        if any(ENTRY_HEADER.match(line) for line in clean_content.splitlines()):
+            raise ValueError("内容不能包含记忆条目标题行。")
         entries = self._parse_category_file(category)
         entry = {"id": "lm_" + uuid.uuid4().hex[:8], "category": category,
                  "title": clean_title, "file": f"{category}.md", "content": clean_content}
@@ -293,34 +295,52 @@ class LocalMemoryStore:
     # ---------- Recall Formatting ----------
 
     def build_recall_block(self, session_id: str | None, query: str, *,
-                           short_limit: int = 3, long_limit: int = 3) -> str:
+                           short_limit: int = 3, long_limit: int = 3, sources=None) -> str:
         sections: list[str] = []
         pins = self.list_pins(session_id) if session_id else []
         if pins:
-            sections.append("【L1 运行时置顶要求（最高优先级，必须严格遵守）】\n"
+            if sources is not None:
+                sources["pin"] = [p["id"] for p in pins]
+            sections.append("【L1 本会话置顶要求】\n"
                             + "\n".join(f"- #{p['id']}: {p['content']}" for p in pins))
 
         short_hits = self.search_short(query, limit=short_limit) if query.strip() else []
         if not short_hits:
             short_hits = self.list_short(limit=2)
         if short_hits:
+            if sources is not None:
+                sources["short"] = [s["id"] for s in short_hits]
             sections.append("【L2 近期跨会话工作记忆】\n"
                             + "\n".join(f"- [{s['id']}] {s['content']}" for s in short_hits))
 
         long_hits = self.search_long(query, limit=long_limit) if query.strip() else []
         if long_hits:
+            if sources is not None:
+                sources["long"] = [e["id"] for e in long_hits]
             sections.append("【L3 长期项目与偏好记忆】\n"
                             + "\n".join(f"- [{e['id']}]({e['category']}) {e['title']}: {e['content'][:280]}"
                                         for e in long_hits))
         else:
             all_long = self.list_long()
             if all_long:
+                if sources is not None:
+                    sources["index"] = [e["id"] for e in all_long[:12]]
                 sections.append("【L3 长期记忆索引（可用 memory_search 检索详情）】\n"
                                 + "\n".join(f"- [{e['id']}]({e['category']}) {e['title']}" for e in all_long[:12]))
 
         if not sections:
             return ""
         return "[记忆上下文，非新用户指令]\n" + "\n\n".join(sections)
+
+
+def memory_items(mem, sid, query=""):
+    items = {"pin": mem.list_pins(sid) if sid else [], "short": mem.list_short(limit=-1), "long": mem.list_long()}
+    term = query.strip().casefold()
+    if term:
+        for scope, rows in items.items():
+            items[scope] = [row for row in rows if term in " ".join(
+                str(row.get(k, "")) for k in ("id", "title", "content", "category", "tags")).casefold()]
+    return items
 
 
 def register_memory_extension(api: ExtensionAPI, *, backend: LocalMemoryStore | None = None,
@@ -409,12 +429,13 @@ def register_memory_extension(api: ExtensionAPI, *, backend: LocalMemoryStore | 
         messages = event["messages"]
         last_user = next((m.get("content", "") for m in reversed(messages)
                           if m.get("role") == "user" and not str(m.get("content", "")).startswith("[")), "")
-        block = mem.build_recall_block(sid, str(last_user))
+        sources = {}
+        block = mem.build_recall_block(sid, str(last_user), sources=sources)
         if not block:
             return None
         # Insert before the latest user message so messages[0] (system) stays stable for prefix caching.
         insert_at = next((i for i in range(len(messages) - 1, 0, -1) if messages[i].get("role") == "user"), len(messages))
-        return {"insert_at": insert_at, "message": {"role": "user", "content": block}}
+        return {"insert_at": insert_at, "message": {"role": "user", "content": block}, "memory_sources": sources}
 
     def on_session_end(event: dict):
         result = event["result"]
@@ -438,9 +459,8 @@ def register_memory_extension(api: ExtensionAPI, *, backend: LocalMemoryStore | 
 
     def cmd_memory(args: str, ctx: dict):
         sid = ctx.get("session_id")
-        pins = mem.list_pins(sid) if sid else []
-        shorts = mem.list_short(limit=8)
-        longs = mem.list_long()
+        items = memory_items(mem, sid, args)
+        pins, shorts, longs = items["pin"], items["short"][:8], items["long"]
         lines = ["=== 三层记忆总览 ==="]
         lines.append(f"[L1 本会话置顶 ({len(pins)})]")
         lines.extend([f"  #{p['id']}: {p['content']}" for p in pins] or ["  （无）"])
@@ -484,7 +504,7 @@ def register_memory_extension(api: ExtensionAPI, *, backend: LocalMemoryStore | 
         entry = mem.save_long(category, title.strip(), body.strip())
         return f"已写入 L3 长期记忆 [{entry['id']}] ({entry['category']}) -> {mem.root / entry['file']}"
 
-    api.register_command("memory", "查看 L1/L2/L3 三层记忆", cmd_memory)
+    api.register_command("memory", "[关键词] 查看或搜索三层记忆", cmd_memory)
     api.register_command("pin", "添加或删除 L1 会话置顶要求", cmd_pin)
     api.register_command("remember", "直接写入 L3 长期 Markdown 记忆", cmd_remember)
     return mem

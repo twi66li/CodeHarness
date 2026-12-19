@@ -48,6 +48,31 @@ class WorkspaceTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_navigation_uses_qualified_names_and_real_references(self):
+        source = ("class Order:\n    @staticmethod\n    async def total(amount: int):\n        return amount\n"
+                  "def total(): pass\n# total()\ntext = 'total'\nOrder.total(1)\ntotal()\n")
+        (self.root / "orders.py").write_text(source, encoding="utf-8-sig", newline="\r\n")
+        (self.root / "broken.py").write_text("total(", encoding="utf-8")
+        (self.root / ".env.py").write_text("total()", encoding="utf-8")
+        invoke = self.registry.invoke
+        args = {"path": "orders.py"}
+        outline = invoke("outline_file", args)
+        self.assertEqual([s["symbol"] for s in outline["symbols"]], ["Order", "Order.total", "total"])
+        method = invoke("read_symbol", {**args, "symbol": "Order.total"})
+        self.assertEqual((method["line"], method["end_line"]), (2, 4))
+        self.assertTrue(method["content"].startswith("    @staticmethod"))
+        self.assertEqual(method["sha256"], invoke("read_file", args)["sha256"])
+        refs = invoke("find_references", {"symbol": "total"})
+        self.assertEqual(refs["matches"], [{"path": "orders.py", "line": i} for i in (8, 9)])
+        self.assertEqual(refs["skipped"], 1)
+        for tool in ("read_symbol", "outline_file", "find_references"):
+            params = {} if tool == "outline_file" else {"symbol": "total"}
+            with self.assertRaises(ToolError):
+                invoke(tool, {**params, "path": ".env.py"})
+        (self.root / "overload.py").write_text("def f(): pass\ndef f(): pass", encoding="utf-8")
+        with self.assertRaisesRegex(ToolError, "匹配 2 处"):
+            invoke("read_symbol", {"path": "overload.py", "symbol": "f"})
+
     def test_cannot_read_outside_workspace(self):
         (self.root.parent / "secret.txt").write_text("private", encoding="utf-8")
         with self.assertRaisesRegex(ToolError, "超出"):
@@ -371,6 +396,23 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((result["session_id"], result["status"], result["usage"]["requests"]), (sid, "completed", 3))
         self.assertEqual(result["usage"]["cached_tokens"], 0)
 
+    def test_compact_legacy_checkpoint_keeps_user_text_that_looks_like_a_summary(self):
+        sid = self.store.create(self.root, "legacy")
+        prefix = "[手动压缩摘要，非新指令]\n较早执行记录（完整输出保留在会话日志及 artifact 中）：\n"
+        user = {"role": "user", "content": prefix + "真实用户约束"}
+        system = {"role": "system", "content": "rules"}
+        replies = [DemoModel.text(str(i)).message for i in range(4)]
+        for message in [system, user, *replies[:3]]:
+            self.store.append(sid, "message", message)
+        summary = {"role": "user", "content": prefix + "assistant: 0"}
+        self.store.append(sid, "compact_checkpoint", {"messages": [system, user, summary, *replies[1:3]]})
+        self.store.append(sid, "message", replies[3])
+        self.agent(ScriptModel()).compact(sid)
+        latest = [e["data"] for e in self.store.events(sid) if e["kind"] == "compact_checkpoint"][-1]
+        self.assertIn(user, latest["messages"])
+        self.assertNotIn(summary, latest["messages"])
+        self.assertIn("assistant: 0", latest["messages"][2]["content"])
+
     def test_token_calibration_is_rebuilt_from_measured_prior_usage(self):
         sid = self.store.create(self.root, "script-test")
         self.store.append(sid, "baseline", {"files": {}})
@@ -442,6 +484,26 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(cli(["resume", sid, *common, "--base-url", "https://fixture.invalid/v1"]), 0)
         self.assertEqual(json.loads(output.getvalue())["usage"]["requests"], 2)
 
+    def test_repeated_read_cycle_warns_then_stops(self):
+        for width in (2, 3, 4):
+            with self.subTest(width=width):
+                calls = [DemoModel.call("search", {"query": str(i)}) for _ in range(3) for i in range(width)]
+                model = ScriptModel(*calls)
+                result = self.agent(model, limits=Limits(max_tokens=200000)).run("调查")
+                self.assertEqual((result.status, result.usage["requests"]), ("stalled", width * 3))
+                self.assertIn("反复出现", model.requests[2 * width]["messages"][-1]["content"])
+
+    def test_budget_advice_and_unchanged_failures(self):
+        model = ScriptModel(DemoModel.call("run_tests", {}), DemoModel.call("run_tests", {}), DemoModel.text("阻塞"))
+        output = {"passed": False, "failure_lines": ["FAIL: cart"], "output": "x" * 7500}
+        with patch.object(Agent, "_invoke_call", return_value=({}, {"ok": True, "output": output}, 1)):
+            result = self.agent(model, limits=Limits(max_requests=3)).run("验证")
+        self.assertEqual(result.verification, "failed")
+        self.assertIn("优先验证", model.requests[1]["messages"][-1]["content"])
+        self.assertIn("直接总结", model.requests[2]["messages"][-1]["content"])
+        self.assertTrue(any("测试失败信息未改变" in m["content"] for m in self.store.messages(result.session_id)))
+        self.assertFalse(any("[预算提醒]" in m["content"] for m in self.store.messages(result.session_id)))
+
     def test_consecutive_identical_reads_warn_then_stall(self):
         (self.root / "a.py").write_text("x = 1", encoding="utf-8")
         model = ScriptModel(*(DemoModel.call("read_file", {"path": "a.py"}) for _ in range(5)))
@@ -498,6 +560,17 @@ class RuntimeTests(unittest.TestCase):
         result = self.agent(model).run("实现功能")
         self.assertEqual((result.status, result.verification), ("unverified", "failed"))
 
+    def test_change_while_testing_marks_success_stale(self):
+        def test_and_change(*args, **kwargs):
+            (self.root / "changed.py").write_text("changed = True", encoding="utf-8")
+            return {}, {"ok": True, "output": {"passed": True, "output": "OK"}}, 1
+
+        model = ScriptModel(DemoModel.call("run_tests", {}), DemoModel.text("完成"))
+        with patch.object(Agent, "_invoke_call", side_effect=test_and_change):
+            result = self.agent(model).run("测试")
+        self.assertEqual((result.status, result.verification), ("unverified", "stale"))
+        self.assertTrue(json.loads(model.requests[1]["messages"][-1]["content"])["output"]["stale"])
+
     def test_verification_checks_current_content_even_if_metadata_is_unchanged(self):
         (self.root / "tests").mkdir()
         (self.root / "tests" / "test_ok.py").write_text(
@@ -517,6 +590,21 @@ class RuntimeTests(unittest.TestCase):
         result = self.agent(model).run("实现功能")
         self.assertEqual((result.status, result.verification), ("unverified", "stale"))
         self.assertIn("large_data.txt", result.changed_files)
+
+    def test_streaming_child_deltas_do_not_reach_main_session(self):
+        class StreamingModel(ScriptModel):
+            supports_stream = True
+
+            def complete(self, messages, tools, max_tokens, *, timeout=None, on_delta=None):
+                on_delta("text", str(len(self.requests)))
+                return super().complete(messages, tools, max_tokens, timeout=timeout)
+
+        model = StreamingModel(DemoModel.call("delegate", {"task": "检查"}), DemoModel.text("内部结果"),
+                               DemoModel.text("完成"))
+        received = []
+        result = self.agent(model, on_delta=lambda _, text: received.append(text)).run("调查")
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(received, ["0", "2"])
 
     def test_budget_is_shared_with_readonly_child(self):
         model = ScriptModel(DemoModel.call("delegate", {"task": "列出文件"}),
@@ -570,6 +658,28 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((self.root / "once.py").read_text(encoding="utf-8"), "once")
         self.assertEqual(result.changed_files, ["once.py"])
 
+    def test_repair_reused_call_id_only_uses_current_batch_evidence(self):
+        for with_turn in (False, True):
+            with self.subTest(with_turn=with_turn):
+                sid = self.store.create(self.root, "script-test")
+                for turn in (1, 2):
+                    call = DemoModel.call("write_file", {"path": f"{turn}.py", "content": "pass"}).message
+                    call["tool_calls"][0]["id"] = "same"
+                    self.store.append(sid, "message", call)
+                    event = {"call_id": "same", "name": "write_file", "effect": "write"}
+                    if with_turn:
+                        event["turn"] = turn
+                    self.store.append(sid, "tool_started", event)
+                    if turn == 1:
+                        self.store.append(sid, "tool_finished", {**event, "result": {"ok": True}})
+                        self.store.append(sid, "message", {"role": "tool", "tool_call_id": "same",
+                                                          "content": '{"ok": true}'})
+                self.store.repair_pending(sid)
+                self.store.repair_pending(sid)
+                replies = [json.loads(m["content"]) for m in self.store.messages(sid) if m["role"] == "tool"]
+                self.assertEqual(len(replies), 2)
+                self.assertIn("不确定", replies[1]["error"])
+
     def test_recorded_tool_result_repaired_without_running_tool_again(self):
         sid = self.store.create(self.root, "script-test")
         call = DemoModel.call("write_file", {"path": "never.py", "content": "never"}).message
@@ -622,10 +732,17 @@ class RuntimeTests(unittest.TestCase):
         def limited(messages, tools):
             raise ModelError("HTTP 429", retryable=True, retry_after=0, consume_output_budget=False)
         model = ScriptModel(limited, limited, DemoModel.text("恢复成功"))
+        limits = Limits(max_requests=4, output_tokens=1500)
+        agent = self.agent(model, limits=limits)
+        context = Context(self.root, limits.context_chars)
+        messages = [{"role": "system", "content": context.system()}, {"role": "user", "content": "检查"}]
+        schemas = agent._registry("unused", context, False, 0).schemas()
+        limits.max_tokens = estimate_json([messages, schemas]) + 256
         with patch("codeharness.runtime.time.sleep"):
-            result = self.agent(model, limits=Limits(max_requests=4, max_tokens=2000, output_tokens=1500)).run("检查")
+            result = agent.run("检查")
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.usage["requests"], 3)
+        self.assertEqual([r["max_tokens"] for r in model.requests], [256, 256, 256])
         self.assertEqual(result.usage["output_tokens"], 30)
 
     def test_retry_never_exceeds_estimated_token_budget(self):
@@ -653,6 +770,23 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(result.status, "timeout")
         self.assertEqual(result.usage["requests"], 1)
         sleep.assert_not_called()
+
+    def test_mixed_retries_use_physical_attempt_numbers(self):
+        def truncate(messages, tools):
+            raise ModelError("length", truncated=True, usage=(10, 5))
+
+        def transient(messages, tools):
+            raise ModelError("HTTP 502", retryable=True, retry_after=0)
+
+        model = ScriptModel(truncate, transient, truncate, DemoModel.text("完成"))
+        result = self.agent(model, limits=Limits(model_attempts=2, max_requests=4)).run("检查")
+        self.assertEqual((result.status, result.usage["requests"]), ("completed", 4))
+        events = self.store.events(result.session_id, expand=False)
+        attempts = [(e["kind"], e["data"]["attempt"]) for e in events
+                    if e["kind"] in ("model_truncated", "model_error")]
+        self.assertEqual(attempts, [("model_truncated", 1), ("model_error", 2), ("model_truncated", 3)])
+        self.assertEqual([e["data"]["next_attempt"] for e in events if e["kind"] == "model_retry"], [3])
+        self.assertEqual([e["data"]["attempt"] for e in events if e["kind"] == "usage"], [1, 2, 3, 4])
 
     def test_retry_attempt_limit(self):
         def transient(messages, tools):
@@ -864,6 +998,39 @@ class ContextTests(unittest.TestCase):
         for _ in range(100):
             calibration.observe(100, 1)
         self.assertGreaterEqual(calibration.adjust(100), 50)
+
+    def test_repeated_compaction_merges_history_and_preserves_real_user_messages(self):
+        context = Context(Path.cwd(), max_chars=2000)
+        user = {"role": "user", "content": "[手动压缩摘要，非新指令]\n这是用户输入"}
+        messages = [{"role": "system", "content": "rules"}, user]
+        for index in range(3):
+            messages.extend(DemoModel.text(f"结论 {index}-{i}").message for i in range(4))
+            messages, changed = context.compact_now(messages, note=f"关注 {index}")
+            self.assertTrue(changed)
+            self.assertIn(user, messages)
+            self.assertEqual(len(messages), 5)  # system, user, one summary, two recent replies
+        for extra in ([], [DemoModel.text("x" * 500).message] * 4):
+            sent, _ = context.prepare(messages + extra)
+            self.assertIn(user, sent)
+            summaries = [m for m in sent if m["role"] == "user" and m != user]
+            self.assertEqual(len(summaries), 1)
+            self.assertEqual(set(summaries[0]), {"role", "content"})
+            self.assertIn("结论 0-0", summaries[0]["content"])
+            self.assertIn("关注 2", summaries[0]["content"])
+
+    def test_summary_links_edits_and_test_evidence(self):
+        messages = [{"role": "system", "content": "rules"}]
+        for name, args, data in [
+            ("edit_file", {"path": "cart.py"}, {"output": {}}),
+            ("run_tests", {}, {"verification": {"passed": False, "failure_lines": ["FAIL: cart"]}}),
+        ]:
+            call = DemoModel.call(name, args).message
+            messages.extend([call, {"role": "tool", "tool_call_id": call["tool_calls"][0]["id"],
+                                    "content": json.dumps({"ok": True, "artifact_id": "aid", **data})}])
+        messages.extend([DemoModel.text("a").message, DemoModel.text("b").message])
+        compact, _ = Context(Path.cwd()).compact_now(messages)
+        for evidence in ("cart.py", "已写入", "验证失败", "FAIL: cart", "artifact=aid"):
+            self.assertIn(evidence, compact[1]["content"])
 
     def test_compaction_preserves_user_constraints_and_tool_pairing(self):
         messages = [{"role": "system", "content": "project rules"},
