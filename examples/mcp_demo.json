@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "demo": {
+      "command": "python",
+      "args": ["-I", "-B", "mcp_demo.py"],
+      "cwd": "."
+    }
+  }
+}
