@@ -70,6 +70,7 @@ class LoopState:
     messages: list[dict] = field(default_factory=list)
     legacy_skills: dict[str, str] = field(default_factory=dict)
     event_cursor: int = 0
+    writes: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
     status: str = "budget_exhausted"
     answer: str = "已达到任务预算。可增加预算后恢复会话。"
 
@@ -316,7 +317,8 @@ class Agent:
         result = self._finalize(state, baseline)
         if not readonly and self._extensions is not None:
             try:
-                self._extensions.emit("session_end", {"session_id": sid, "task": task, "result": result})
+                self._extensions.emit("session_end", {"session_id": sid, "task": task, "result": result,
+                                                      "agent_changed_files": sorted(state.writes)})
             except Exception:
                 pass
         return result
@@ -770,6 +772,11 @@ class Agent:
         if outcome["ok"]:
             try:
                 output = outcome["output"]
+                if name in {"write_file", "edit_file", "apply_patch"}:
+                    for row in output["files"] if name == "apply_patch" else [output]:
+                        path = self.workspace.path(row["path"]).relative_to(self.workspace.root).as_posix()
+                        before = state.writes[path][0] if path in state.writes else row.get("before_sha256")
+                        state.writes[path] = (before, row.get("after_sha256", row.get("sha256")))
                 if name == "run_tests":
                     run_tests_snapshot = self.workspace.snapshot(use_cache=False)
                     if test_inputs != run_tests_snapshot:
@@ -837,6 +844,9 @@ class Agent:
         status, answer = state.status, state.answer
         current = self.workspace.snapshot(use_cache=False)
         changes = sorted(p for p in baseline.keys() | current.keys() if baseline.get(p) != current.get(p))
+        # 会话累计差异用于验证。自动记忆仅采信本轮文件工具写入且仍与磁盘一致的结果。
+        state.writes = {path: (before, after) for path, (before, after) in state.writes.items()
+                        if before != after and current.get(path) == after}
         check = self.store.latest_data(sid, "verification")
         verification = "not_run"
         if check:
@@ -847,6 +857,6 @@ class Agent:
             status = "verified" if verification == "passed" else "unverified"
         self._save_snapshot(sid, "checkpoint", current)
         self.store.append(sid, "result", {"status": status, "answer": answer, "verification": verification,
-            "changed_files": changes})
+            "changed_files": changes, "agent_changed_files": sorted(state.writes)})
         self.store.status(sid, status)
         return Result(sid, status, answer, verification, changes, self.store.usage(sid))

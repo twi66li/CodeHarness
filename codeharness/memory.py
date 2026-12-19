@@ -441,15 +441,16 @@ def register_memory_extension(api: ExtensionAPI, *, backend: LocalMemoryStore | 
         result = event["result"]
         if result.status not in {"completed", "verified", "unverified"}:
             return
-        if not result.changed_files:
+        files = event.get("agent_changed_files", [])
+        if not files:
             return
         task = str(event.get("task", "")).strip()[:120]
-        summary = f"任务「{task}」改动了 {', '.join(result.changed_files[:6])}（状态：{result.status}）。"
+        summary = f"任务「{task}」改动了 {', '.join(files[:6])}（状态：{result.status}）。"
         existing = mem.list_short(limit=3)
         if any(item["content"] == summary for item in existing):
             return
         mem.save_short(summary, source_session=result.session_id, ttl_days=ttl_days,
-                       tags=tuple(result.changed_files[:4]))
+                       tags=tuple(files[:4]))
 
     api.on("session_start", on_session_start)
     api.on("before_context", on_before_context)

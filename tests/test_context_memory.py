@@ -27,6 +27,23 @@ class ContextMemoryTests(unittest.TestCase):
     def make_agent(self, db, sid=None, **kw):
         return Agent(self.model, self.root, db, enable_memory=True, **kw)
 
+    def test_auto_memory_only_credits_confirmed_writes_in_this_run(self):
+        with closing(self.make_agent(self.db)) as agent:
+            sid = agent.run("开始").session_id
+            (self.root / "external.py").write_text("a=1", encoding="utf-8")
+            agent.run("/plan list 调查 | 测试", session_id=sid)
+            self.assertEqual(agent.memory_store().list_short(), [])
+            agent.policy.allow_write = True
+            self.model.complete.side_effect = [
+                DemoModel.call("write_file", {"path": "own.py", "content": "b=2"}), DemoModel.text("已完成")]
+            result = agent.run("新增模块", session_id=sid)
+            self.assertEqual(result.changed_files, ["external.py", "own.py"])
+            self.assertEqual(self.db.latest_data(sid, "result")["agent_changed_files"], ["own.py"])
+            agent.run("/plan", session_id=sid)
+            item, = agent.memory_store().list_short()
+            self.assertIn("own.py", item["content"])
+            self.assertNotIn("external.py", item["content"])
+
     def memory(self, sid=None, **body):
         return self.gui.action("/api/memory", {"id": sid, **body})
 
