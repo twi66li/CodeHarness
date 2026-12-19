@@ -151,14 +151,15 @@ def impact(path, ctx):
         note += " 差异过大，已按整个变更文件分析，结果可能偏多。"
     if skipped:
         note += f" 跳过 {len(skipped)} 个过大或无法解析的文件，如 {skipped[0]}。"
+    scope_note = note
     if len(sites) > 50 or len(tests) > 30 or len(seeds) > 30:
         note += " 仅展示前 30 个符号、50 处调用和 30 个测试文件。"
     report = {"type": "impact", "files": sorted(targets), "symbols": sorted(seeds)[:30],
-              "calls": sites[:50], "tests": sorted(tests)[:30], "note": note + " 未执行测试。",
-              "scope_note": note}
+              "calls": sites[:50], "tests": sorted(tests), "note": note + " 未执行测试。",
+              "scope_note": scope_note}
     rows = ["分析文件 " + "、".join(report["files"]), "相关符号 " + ("、".join(report["symbols"]) or "未定位")]
     rows.extend(f"{s['file']}:{s['line']}  {s['caller']} → {s['callee']}" for s in report["calls"])
-    rows += ["建议测试 " + ("、".join(report["tests"]) or "未定位"), report["note"]]
+    rows += ["建议测试 " + ("、".join(report["tests"][:30]) or "未定位"), report["note"]]
     return "completed", "\n".join(rows), report
 
 

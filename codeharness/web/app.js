@@ -231,7 +231,7 @@ function analysisCard(step,latestPlan) {
     content+=a.calls.map(c=>'<div class="callsite"><small>'+(c.depth===1?'直接':'间接')+'</small><code>'+
       esc(c.file)+':'+esc(c.line)+'</code><div>'+esc(c.caller)+' → '+esc(c.callee)+'</div></div>').join('')||
       '<p>未定位到静态调用方。</p>';
-    content+='<h3>'+icon('test')+'建议测试</h3><div class="paths">'+(a.tests.map(esc).join('<br>')||'未定位')+'</div>';
+    content+='<h3>'+icon('test')+'建议测试 · '+a.tests.length+'</h3><div class="paths">'+(a.tests.slice(0,30).map(esc).join('<br>')||'未定位')+'</div>';
   }
   return '<article class="analysis">'+content+'<small>'+esc(a.note)+'</small></article>';
 }

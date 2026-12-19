@@ -55,6 +55,26 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(report["results"]), 1)
         self.assertEqual(len(self.db.events(result.session_id, kinds=("tool_started",))), 1)
 
+    def test_impact_display_limit_does_not_limit_selected_tests(self):
+        for i in range(31):
+            (self.root / f"tests/test_{i:02}.py").write_text(
+                "from cart import total\ndef test_price(): assert total() == 1\n", encoding="utf-8")
+        self.test_file.write_text("import unittest\n", encoding="utf-8")
+        for args in (["init", "-q"], ["add", "tests", "cart.py"], ["-c", "user.name=Test",
+                     "-c", "user.email=test@example.org", "commit", "-qm", "base"]):
+            subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+        (self.root / "cart.py").write_text("def total(): return 1\n", encoding="utf-8")
+        impact = self.agent.run("/impact")
+        self.assertNotIn("test_30.py", impact.answer.split("建议测试 ")[-1])
+        preview = self.agent.run("/test")
+        targets = self.db.latest_data(preview.session_id, "analysis")["targets"]
+        self.assertEqual(len(targets), 31)
+        self.agent.run_selected_test = Mock(side_effect=lambda state, registry, runner, path, initial:
+                                            {"output": {"passed": path != "tests/test_30.py"}})
+        result = self.agent.run("/test run")
+        self.assertEqual(result.status, "error")
+        self.assertEqual([call.args[3] for call in self.agent.run_selected_test.call_args_list], targets)
+
     def test_permission_disabled_tool_and_unsafe_target(self):
         self.agent.policy = Policy()
         self.agent.executor = Mock()
