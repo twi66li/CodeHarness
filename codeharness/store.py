@@ -158,9 +158,19 @@ class Store:
             self.db.execute("INSERT INTO events(session_id,time,kind,data) VALUES (?,?,?,?)",
                             (sid, now(), "status", json.dumps({"status": status})))
 
-    def events(self, sid: str, *, after: int = 0, expand: bool = True) -> list[dict]:
+    def latest_data(self, sid: str, kind: str) -> dict | None:
+        row = self.db.execute("SELECT data FROM events WHERE session_id=? AND kind=? ORDER BY id DESC LIMIT 1",
+                              (sid, kind)).fetchone()
+        return json.loads(row["data"]) if row else None
+
+    def events(self, sid: str, *, after: int = 0, expand: bool = True, kinds: tuple[str, ...] = (),
+               latest: bool = False) -> list[dict]:
+        query = "SELECT * FROM events WHERE session_id=? AND id>?"
+        if kinds:
+            query += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
+        order = " ORDER BY id DESC LIMIT 1" if latest else " ORDER BY id"
         events = [{"id": r["id"], "time": r["time"], "kind": r["kind"], "data": json.loads(r["data"])}
-                  for r in self.db.execute("SELECT * FROM events WHERE session_id=? AND id>? ORDER BY id", (sid, after))]
+                  for r in self.db.execute(query + order, (sid, after, *kinds))]
         if not expand:
             return events
         cached_blobs = {}
@@ -269,32 +279,35 @@ class Store:
 
     def repair_pending(self, sid: str):
         """Never replay an uncertain side effect after an interrupted process."""
-        events = self.events(sid, expand=False)
-        answered = {e["data"]["tool_call_id"] for e in events
-                    if e["kind"] == "message" and e["data"]["role"] == "tool"}
-        started = {e["data"]["call_id"]: e["data"].get("effect") for e in events if e["kind"] == "tool_started"}
-        finished = {e["data"]["call_id"]: e["data"]["result"] for e in events if e["kind"] == "tool_finished"}
-        for event in events:
-            if event["kind"] != "message":
-                continue
-            for call in event["data"].get("tool_calls", []):
-                cid = call["id"]
-                if cid in answered:
-                    continue
-                if cid in finished:
-                    result = finished[cid]
-                elif started.get(cid) == "read":
-                    result = {"ok": False, "error": "只读工具调用被中断，可以安全地重新执行。"}
-                elif cid in started:
-                    result = {"ok": False, "error":
-                        "执行被中断，工具是否产生副作用尚不确定。先检查文件或测试状态，不要直接重复写操作。"}
-                else:
-                    result = {"ok": False, "error": "前序调用中断，本工具调用尚未执行。"}
-                self.append(sid, "message", {"role": "tool", "tool_call_id": cid,
-                                           "content": json.dumps(result, ensure_ascii=False)})
-                self.append(sid, "tool_reconciled", {"call_id": cid, "completed": cid in finished,
-                                                     "started": cid in started})
-                answered.add(cid)
+        # IDs can recur in later replies. Event order also works for logs without turn numbers.
+        pending = {}
+        for event in self.events(sid, expand=False, kinds=("message", "tool_started", "tool_finished")):
+            kind, data = event["kind"], event["data"]
+            if kind == "message":
+                if data["role"] == "assistant":
+                    for call in data.get("tool_calls", []):
+                        pending[call["id"]] = {}
+                elif data["role"] == "tool":
+                    pending.pop(data["tool_call_id"], None)
+            elif kind == "tool_started" and data["call_id"] in pending:
+                pending[data["call_id"]]["effect"] = data.get("effect")
+            elif kind == "tool_finished" and data["call_id"] in pending:
+                pending[data["call_id"]]["result"] = data["result"]
+
+        for cid, evidence in pending.items():
+            if "result" in evidence:
+                result = evidence["result"]
+            elif evidence.get("effect") == "read":
+                result = {"ok": False, "error": "只读工具调用被中断，可以安全地重新执行。"}
+            elif "effect" in evidence:
+                result = {"ok": False, "error":
+                    "执行被中断，工具是否产生副作用尚不确定。先检查文件或测试状态，不要直接重复写操作。"}
+            else:
+                result = {"ok": False, "error": "前序调用中断，本工具调用尚未执行。"}
+            self.append(sid, "message", {"role": "tool", "tool_call_id": cid,
+                                         "content": json.dumps(result, ensure_ascii=False)})
+            self.append(sid, "tool_reconciled", {"call_id": cid, "completed": "result" in evidence,
+                                                "started": "effect" in evidence})
 
     # ---------- Session Tree (Fork & Inspect) ----------
 
@@ -377,7 +390,7 @@ class Store:
             "from_event_id": selected[-1]["id"],
             "label": label.strip(),
         })
-        copy_kinds = {"baseline", "message", "skill_loaded", "skill_injected", "sandbox_config",
+        copy_kinds = {"baseline", "message", "analysis", "plan", "skill_loaded", "skill_injected", "sandbox_config",
                       "compact_checkpoint", "checkpoint", "verification", "tool_started", "tool_finished"}
         for event in selected:
             kind, data = event["kind"], event["data"]

@@ -3,6 +3,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -78,7 +79,9 @@ class DockerSandboxTests(unittest.TestCase):
             (root / "tests" / "test_ok.py").write_text("pass\n", encoding="utf-8")
             workspace = Workspace(root)
             registry = Registry(workspace, Policy(allow_exec=True, pass_env=("ALLOWED_VAR",)))
-            register_workspace_tools(registry, enable_bash=True, executor=DockerExecutor("python:3.12-slim"))
+            executor = DockerExecutor("python:3.12-slim")
+            self.addCleanup(executor.close)
+            register_workspace_tools(registry, enable_bash=True, executor=executor)
 
             with patch("codeharness.sandbox.subprocess.Popen") as launch:
                 proc = launch.return_value
@@ -133,6 +136,7 @@ class DockerSandboxTests(unittest.TestCase):
             (root / "state.db").write_text("state marker", encoding="utf-8")
             (root / "state.db-wal").write_text("journal marker", encoding="utf-8")
             executor = DockerExecutor(excluded_paths=(root / "settings.txt",))
+            self.addCleanup(executor.close)
             executor.exclude_store(root / "state.db")
 
             def run(_argv, staged, _env, _timeout, _pass_env):
@@ -146,6 +150,37 @@ class DockerSandboxTests(unittest.TestCase):
                 self.assertEqual(executor.run_shell("echo ok", root, {}, 30).exit_code, 0)
             self.assertEqual((root / "input.txt").read_text(encoding="utf-8"), "changed")
             self.assertEqual((root / "output.txt").read_text(encoding="utf-8"), "result")
+
+    def test_staging_reuses_unchanged_files_and_discards_unexpected_entries(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "stable").write_text("stable", encoding="utf-8")
+            data = root / "data"
+            data.write_text("a", encoding="utf-8")
+            executor = DockerExecutor()
+            self.addCleanup(executor.close)
+            stages = []
+
+            def run(_argv, staged, *_args):
+                stages.append(staged)
+                self.assertEqual((staged / "data").read_bytes(), data.read_bytes())
+                self.assertFalse((staged / ".env").exists())
+                if len(stages) == 2:
+                    (staged / ".env").write_text("temporary", encoding="utf-8")
+                return ExecResult(0, "ok")
+
+            with patch.object(executor, "_run_container", side_effect=run), \
+                    patch("codeharness.sandbox.shutil.copy2", wraps=shutil.copy2) as copy:
+                executor.run_shell("true", root, {}, 30)
+                copy.reset_mock()
+                data.write_text("b", encoding="utf-8")
+                executor.run_shell("true", root, {}, 30)
+                self.assertEqual(stages[0], stages[1])
+                self.assertEqual([c.args[0] for c in copy.call_args_list], [data])
+                executor.run_shell("true", root, {}, 30)
+                self.assertNotEqual(stages[1], stages[2])
+            executor.close()
+            self.assertFalse(stages[-1].exists())
 
     def test_cli_accepts_sandbox_flags_and_passes_docker_executor(self):
         with tempfile.TemporaryDirectory() as temp:

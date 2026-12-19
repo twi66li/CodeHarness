@@ -65,6 +65,36 @@ class DockerExecutor:
             raise ValueError("sandbox cpus 必须是正数")
         self.pids_limit = pids_limit
         self.excluded_paths = {path.resolve() for path in excluded_paths}
+        self._temp = None
+        self._root = None
+        self._staged_files = {}
+
+    def close(self):
+        if self._temp is not None:
+            self._temp.cleanup()
+            self._temp = None
+        self._root = None
+        self._staged_files = {}
+
+    def _reusable(self, staged: Path, files: dict) -> bool:
+        # A previous command may have created hidden files, links or special nodes.
+        # Discard the entire temporary copy if its shape is no longer safe to reuse.
+        parents = {p for relative in files for p in relative.parents}
+        seen = set()
+        for current, dirs, names in os.walk(staged):
+            for name in dirs + names:
+                path = Path(current) / name
+                relative = path.relative_to(staged)
+                if path.is_symlink() or path.resolve() != path:
+                    return False
+                if path.is_dir():
+                    if relative not in parents:
+                        return False
+                elif relative not in files or not path.is_file() or path.stat().st_nlink != 1:
+                    return False
+                else:
+                    seen.add(relative)
+        return seen == self._staged_files.keys()
 
     def exclude_store(self, path: Path):
         path = path.resolve()
@@ -144,7 +174,7 @@ class DockerExecutor:
                 raise RuntimeError(f"Docker 工作区同步只支持普通文件：{relative.as_posix()}")
         changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
         if not changed:
-            return
+            return after
 
         def check(relative: Path):
             target = root / relative
@@ -178,28 +208,46 @@ class DockerExecutor:
                     else:
                         os.replace(backup, target)
                 raise
+        return after
 
     def _run(self, inner_argv: list[str], cwd: Path, env: dict[str, str], timeout: float,
              pass_env: tuple[str, ...]) -> ExecResult:
         started = time.monotonic()
         root = cwd.resolve()
-        with tempfile.TemporaryDirectory(prefix="codeharness-sandbox-") as temp:
-            staged = Path(temp).resolve()
-            excluded = {staged / path.relative_to(root) for path in self.excluded_paths if path.is_relative_to(root)}
+        try:
+            staged = Path(self._temp.name).resolve() if self._temp else None
             before = {}
             for relative in self._files(root, self.excluded_paths | {staged}):
+                before[relative] = self._fingerprint(root / relative)
+                if time.monotonic() - started >= timeout:
+                    raise subprocess.TimeoutExpired("docker", timeout)
+            if self._root != root or not self._reusable(staged, before):
+                self.close()
+                self._root = root
+                self._temp = tempfile.TemporaryDirectory(prefix="codeharness-sandbox-")
+                staged = Path(self._temp.name).resolve()
+            excluded = {staged / path.relative_to(root) for path in self.excluded_paths if path.is_relative_to(root)}
+            for relative, fingerprint in before.items():
+                if self._staged_files.get(relative) == fingerprint:
+                    continue
                 target = staged / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    target.unlink()
                 shutil.copy2(root / relative, target, follow_symlinks=False)
-                before[relative] = self._fingerprint(target)
+                if target.is_symlink() or self._fingerprint(target) != fingerprint:
+                    raise RuntimeError(f"准备容器副本期间工作区文件已变化：{relative.as_posix()}")
                 if time.monotonic() - started >= timeout:
                     raise subprocess.TimeoutExpired("docker", timeout)
             remaining = timeout - (time.monotonic() - started)
             if remaining <= 0:
                 raise subprocess.TimeoutExpired("docker", timeout)
             result = self._run_container(inner_argv, staged, env, remaining, pass_env)
-            self._sync(root, staged, before, excluded)
+            self._staged_files = self._sync(root, staged, before, excluded)
             return result
+        except BaseException:
+            self.close()
+            raise
 
     def _run_container(self, inner_argv: list[str], staged: Path, env: dict[str, str], timeout: float,
                        pass_env: tuple[str, ...]) -> ExecResult:
