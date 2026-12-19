@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CodeHarness · 工作台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%235548dc' d='M16 1 30 9v6l-14-8-9 5v9l9 5 9-5v-3l5 3v3l-14 8L2 24V9Z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="brand"><button id="navToggle" title="切换会话栏" data-icon="panel"></button>
+    <svg class="mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <path fill="#5147E6" d="M16 1 30 9v6l-14-8-9 5v9l9 5 9-5v-3l5 3v3l-14 8L2 24V9Z"/>
+      <path fill="#877DF9" d="m11 14 5-3 14 8v5l-14-8-5 3z"/>
+    </svg>CodeHarness
+  </div>
+  <div class="project"><span data-icon="folder"></span><b id="project"></b></div>
+  <div class="connection"><span id="online"></span><span id="connection">正在连接</span></div>
+  <button id="queueOpen" title="任务中心" aria-label="任务中心"><span data-icon="queue"></span><span>任务中心</span><b id="queueCount" hidden></b></button>
+  <button id="pluginsOpen" title="插件中心" aria-label="插件中心"><span data-icon="plug"></span><span>插件中心</span></button>
+  <button id="inspectToggle" title="切换执行详情" data-icon="side"></button>
+</header>
+<div id="layout">
+  <nav>
+    <button class="primary" id="new"><span data-icon="plus"></span>新建会话<kbd>Ctrl K</kbd></button>
+    <label class="search"><span data-icon="search"></span><input type="search" placeholder="搜索会话" id="query" aria-label="搜索会话"></label>
+    <div class="group"><strong id="groupName">最近会话</strong><button id="archiveList" title="查看已归档会话" data-icon="archive"></button></div>
+    <div id="sessions"></div>
+    <div id="modelBox"><span class="square" data-icon="cube"></span><div><small>当前模型</small><strong id="model"></strong></div></div>
+  </nav>
+  <main>
+    <div id="heading">
+      <div class="titleRow"><h1 id="title">新建会话</h1><span id="status"></span>
+        <button id="fork" title="从本会话分叉"><span data-icon="branch"></span>分叉</button>
+        <button id="more" title="会话管理" data-icon="more"></button>
+        <div id="menu" hidden><button id="rename"><span data-icon="pen"></span>重命名</button>
+        <button id="archive"></button></div>
+      </div>
+      <div class="tabs"><button id="chat" class="active"><span data-icon="chat"></span>对话</button>
+        <button id="replay"><span data-icon="history"></span>执行回放</button>
+        <button id="contextOpen"><span data-icon="layers"></span>上下文</button>
+        <button id="memoryOpen"><span data-icon="book"></span>项目记忆</button>
+        <button id="parent" hidden></button>
+      </div>
+    </div>
+    <div id="scroll"><div id="timeline"></div><div id="live"></div></div>
+    <div id="controls">
+      <div id="player" hidden>
+        <div class="row"><button id="prev" title="上一步" data-icon="prev"></button>
+          <button id="play" class="primary" title="播放"></button>
+          <button id="next" title="下一步" data-icon="next"></button>
+          <input type="range" id="seek" aria-label="回放进度" min="0" value="0">
+          <span id="position"></span>
+          <select id="speed" aria-label="播放速度"><option value="2">0.5×</option><option value="1" selected>1×</option><option value="0.5">2×</option></select>
+        </div>
+        <div class="note">回放仅展示历史事件，不会调用模型或工具</div>
+      </div>
+      <div id="analysisTools" aria-label="工作台插件">
+        <button id="review" data-command="review" title="审查已跟踪的 Git 变更，可追加相对路径"><span data-icon="shield"></span>代码审查</button>
+        <button id="impact" data-command="impact" title="分析 Python 调用方和测试，可追加文件路径"><span data-icon="branch"></span>影响分析</button>
+        <button id="test" data-command="test" title="预览相关测试，确认后执行"><span data-icon="test"></span>自动测试</button>
+        <button id="plan" data-command="plan" title="输入目标生成计划，或每行列一个步骤"><span data-icon="plan"></span>任务规划</button>
+      </div>
+      <form id="composer">
+        <textarea id="prompt" rows="2" placeholder="描述任务，或继续追问…" aria-label="输入任务"></textarea>
+        <div class="row"><span id="permissions"></span><small>Enter 发送 · Shift + Enter 换行</small>
+          <button class="primary" id="send" title="发送任务" data-icon="up"></button>
+        </div>
+      </form>
+      <div id="hint" class="note" hidden></div>
+    </div>
+  </main>
+  <aside>
+    <div class="inspectorTitle"><span data-icon="activity"></span><b>执行详情</b><button id="closeAside" title="关闭详情" data-icon="close"></button></div>
+    <div id="inspector"></div>
+  </aside>
+</div>
+<button id="backdrop" title="关闭侧栏" hidden></button>
+<dialog id="queue" aria-labelledby="queueTitle">
+  <div class="panelTitle"><h2 id="queueTitle">任务中心</h2><button id="queueClose" data-icon="close" title="关闭"></button></div>
+  <form id="queueForm">
+    <label>新任务<textarea id="queueTask" rows="2" required placeholder="描述任务，或输入 /impact 等插件命令"></textarea></label>
+    <label id="investigationLabel"><span data-icon="branch"></span> 先委派只读调查 <small>可选 · 与主任务共享预算</small>
+      <input id="investigation" placeholder="例如，查找订单金额的调用方并提供文件路径"></label>
+    <div class="queueBar"><p>每项新建会话，按顺序执行</p><button class="primary" id="enqueue"><span data-icon="plus"></span>加入队列</button></div>
+  </form>
+  <div class="queueBar"><strong id="queueState"></strong><button id="queueToggle"></button></div>
+  <p id="queueHint"></p>
+  <div id="queueList"></div>
+  <p id="queueError" role="alert"></p>
+</dialog>
+<dialog id="plugins" aria-labelledby="pluginsTitle">
+  <div class="panelTitle"><h2 id="pluginsTitle">插件中心</h2><button id="pluginsClose" data-icon="close" title="关闭"></button></div>
+  <div class="tabs"><button id="localPlugins" class="active"><span data-icon="layers"></span>项目插件</button>
+    <button id="mcpPlugins"><span data-icon="plug"></span>MCP 工具</button></div>
+  <div id="pluginsBody"></div>
+  <p id="pluginsStatus" role="status"></p>
+</dialog>
+<dialog id="dialog"><form id="edit">
+  <h2 id="dialogTitle"></h2>
+  <label>会话名称<input id="label" required maxlength="90"></label>
+  <label id="turnLabel">分叉位置<select id="turn"></select></label>
+  <p id="warning">分叉会复制所选位置之前的对话。各分支共享当前工作区，文件不会回滚。</p>
+  <div class="row"><button type="button" id="dismiss">取消</button><button class="primary">确定</button></div>
+</form></dialog>
+<dialog id="manage" aria-labelledby="manageTitle">
+  <div class="panelTitle"><h2 id="manageTitle"></h2><button id="manageClose" data-icon="close" title="关闭"></button></div>
+  <div id="contextPanel">
+    <div id="contextStats"></div>
+    <form id="compactForm">
+      <label>压缩重点（可选）<input id="compactNote" placeholder="例如，保留接口兼容性和失败测试"></label>
+      <p>保留用户要求和最近两轮，较早的回答与工具结果会被摘要替代。原始回放保留。</p>
+      <div class="row"><button class="primary" id="compactNow">压缩上下文</button></div>
+    </form>
+  </div>
+  <div id="memoryPanel">
+    <p id="memoryHint">本项目独立存储。相关记忆会随对话发送给模型，请勿保存密钥。</p>
+    <div id="memoryTools">
+      <div class="memoryBar"><input type="search" id="memoryQuery" placeholder="搜索标题、内容或编号" aria-label="搜索记忆">
+        <button class="primary" id="addMemory"><span data-icon="plus"></span>添加记忆</button></div>
+      <form id="memoryForm" hidden>
+        <div class="fields"><label>保存范围<select id="scope"><option value="long">长期记忆</option><option value="short">短期记忆</option><option value="pin">会话置顶</option></select></label>
+          <label id="categoryField">分类<select id="category"><option value="project">项目</option><option value="user">偏好</option><option value="feedback">反馈</option><option value="reference">参考</option></select></label>
+          <label id="ttlField">有效天数<input id="ttl" type="number" value="7" min="1" max="365" required></label>
+        </div>
+        <label id="memoryTitleField">标题<input id="memoryTitle" maxlength="120" required></label>
+        <label>内容<textarea id="memoryText" rows="3" maxlength="4000" required></textarea></label>
+        <div class="row"><button type="button" id="cancelMemory">取消</button><button class="primary" id="saveMemory">保存记忆</button></div>
+      </form>
+      <div id="memoryList"></div>
+    </div>
+  </div>
+  <p role="status" id="manageStatus"></p>
+</dialog>
+<div role="alert" id="toast" hidden></div>
+</body>
+</html>

@@ -9,9 +9,11 @@ import sys
 import uuid
 
 from .demo import DemoModel, create_demo
+from .mcp import load_servers
+from .plugins import PluginCenter
 from .model_pool import ModelPool
 from .models import AnthropicModel, ChatModel
-from .runtime import Agent, Limits
+from .runtime import Agent, Limits, analysis_command
 from .sandbox import DEFAULT_DOCKER_IMAGE, DockerExecutor
 from .store import Store
 from .tools import LocalExecutor, Policy, shell_command, test_subprocess_env
@@ -102,7 +104,7 @@ def isolated_workspace(workspace: Path) -> Path:
 def trace_timeline(events):
     fields = {
         "model_request": ("turn", "attempt", "model", "max_tokens"),
-        "usage": ("turn", "input_tokens", "output_tokens", "cached_tokens", "duration_ms"),
+        "usage": ("turn", "attempt", "input_tokens", "output_tokens", "cached_tokens", "duration_ms"),
         "model_error": ("turn", "attempt", "retryable", "quota_exhausted", "preflight", "duration_ms"),
         "model_retry": ("turn", "next_attempt", "delay_seconds"),
         "model_truncated": ("turn", "attempt", "max_tokens", "duration_ms"),
@@ -151,7 +153,8 @@ def parser() -> argparse.ArgumentParser:
     execution.add_argument("--output-tokens", type=int, default=2048, help="单次模型输出上限")
     execution.add_argument("--context-chars", type=int, default=28000, help="开始压缩旧回合的字符阈值")
     execution.add_argument("--max-seconds", type=int, default=600, help="任务时间预算，在调用边界检查")
-    execution.add_argument("--model-attempts", type=int, default=3, help="每轮模型最多尝试次数（含首次，重试计入总预算）")
+    execution.add_argument("--model-attempts", type=int, default=3,
+                           help="每轮常规请求尝试上限（含首次），输出截断另可重试 2 次，均计入总请求预算")
     execution.add_argument("--no-delegate", action="store_true", help="禁用只读任务委派，便于消融分析")
     execution.add_argument("--disable-tool", action="append", default=[], metavar="NAME", help="禁用一个工具，可重复")
     execution.add_argument("--enable-bash", action="store_true", help="启用工作区 bash 终端命令工具（需要执行权限）")
@@ -163,6 +166,7 @@ def parser() -> argparse.ArgumentParser:
                            help="工具集模式：default 为完整受控工具集，pi 为精简 4 工具模式")
     execution.add_argument("--enable-memory", action="store_true", help="启用 L1/L2/L3 三层会话记忆扩展")
     execution.add_argument("--plugin", type=Path, action="append", default=[], help="加载可信 Python 扩展（本机权限）")
+    execution.add_argument("--mcp-config", type=Path, help="可信本地 stdio 服务配置，需 --allow-exec 和工作台逐项授权")
     run = commands.add_parser("run", parents=[common, execution], help="开始一个仓库任务")
     run.add_argument("task")
     run.add_argument("--isolate", action="store_true", help="在独立 Git worktree 修改，保留产物供检查")
@@ -178,6 +182,8 @@ def parser() -> argparse.ArgumentParser:
     chat.add_argument("--no-memory", action="store_true", help="在交互模式中禁用三层记忆扩展")
     chat.add_argument("--discover-extensions", action="store_true", help="加载工作区中信任的 .codeharness/extensions/*.py")
     chat.add_argument("--confirm", action="store_true", help="开启写文件与执行命令前的交互确认")
+    gui = commands.add_parser("gui", parents=[common, execution], help="启动本机工作台，浏览会话、执行任务和回放")
+    gui.add_argument("--port", type=int, default=8765, help="本机 HTTP 端口，0 为自动分配")
     demo = commands.add_parser("demo", parents=[common], help="离线演示完整调用链；不调用真实模型")
     demo.add_argument("--directory", type=Path, help="演示目录，必须尚不存在")
     commands.add_parser("sessions", parents=[common], help="列出主任务和子任务")
@@ -328,6 +334,8 @@ def run_chat(agent: Agent, workspace: Path, store: Store, policy: Policy, *,
                 new_sid = store.fork(sid, up_to_event_id=cutoff, label=label)
                 agent.copy_session_pins(old_sid, new_sid)
                 if select_executor:
+                    if isinstance(agent.executor, DockerExecutor):
+                        agent.executor.close()
                     agent.executor = select_executor(new_sid)
                 sid = new_sid
                 emit(f"已分叉并切换到新分支：{sid}" + (f" [{label}]" if label else ""))
@@ -348,6 +356,8 @@ def run_chat(agent: Agent, workspace: Path, store: Store, policy: Policy, *,
                     emit("不能切换到只读子任务会话。")
                     continue
                 if select_executor:
+                    if isinstance(agent.executor, DockerExecutor):
+                        agent.executor.close()
                     agent.executor = select_executor(target)
                 sid = target
                 emit(f"已切换到分支：{sid}")
@@ -371,6 +381,9 @@ def run_chat(agent: Agent, workspace: Path, store: Store, policy: Policy, *,
                 emit(f"切换模型失败：{exc}")
             continue
         if line == "/compact" or line.startswith("/compact "):
+            if "context" in agent.disabled_plugins:
+                emit("上下文管理插件已停用。")
+                continue
             if not sid:
                 emit("尚未开始会话，无需压缩。")
                 continue
@@ -382,7 +395,7 @@ def run_chat(agent: Agent, workspace: Path, store: Store, policy: Policy, *,
             else:
                 emit(f"当前仅 {info['before_messages']} 条消息，暂无需压缩。")
             continue
-        if line.startswith("/"):
+        if line.startswith("/") and not analysis_command(line):
             parts = line[1:].split(None, 1)
             cmd_name = parts[0].lower() if parts else ""
             cmd_args = parts[1] if len(parts) == 2 else ""
@@ -432,6 +445,7 @@ def run_chat(agent: Agent, workspace: Path, store: Store, policy: Policy, *,
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     store = None
+    center = None
     try:
         workspace = args.workspace.resolve()
         if not workspace.is_dir():
@@ -490,7 +504,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.command == "chat" and row["parent_id"] is not None:
                     raise ValueError("不能用交互模式恢复只读子任务")
                 workspace = Path(row["workspace"])
-                model_name = model_name or row["model"]
+                if row["model"] != "local":
+                    model_name = model_name or row["model"]
             limits = Limits(args.max_requests, args.max_tokens, args.output_tokens, args.context_chars, args.max_seconds,
                             args.model_attempts)
             if args.models and not args.model_pool:
@@ -502,6 +517,10 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("--model-pool 当前仅支持 openai 协议")
                 model = ModelPool(args.model_pool, env=env, order=args.models,
                                   reasoning_effort=args.reasoning_effort, switch_mid_session=True)
+            elif not model_name and (args.command == "gui" or
+                    (args.command in {"run", "resume"} and analysis_command(
+                        args.task if args.command == "run" else args.message) in {"impact", "test", "plan", "mcp"})):
+                model = None
             else:
                 model = build_model(model_name or "", provider=provider, env=env, base_url=args.base_url,
                                     timeout=min(60, args.max_seconds), reasoning_effort=args.reasoning_effort)
@@ -522,7 +541,8 @@ def main(argv: list[str] | None = None) -> int:
                                 pass_env=tuple(args.pass_env))
                 enable_bash = not args.no_bash
             else:
-                policy = Policy(args.allow_write, args.allow_exec, confirm=confirm, pass_env=tuple(args.pass_env))
+                policy = Policy(args.allow_write, args.allow_exec, confirm=None if args.command == "gui" else confirm,
+                                pass_env=tuple(args.pass_env))
                 enable_bash = args.enable_bash or args.tool_profile == "pi"
             tool_profile = args.tool_profile
             plugins = args.plugin
@@ -532,14 +552,32 @@ def main(argv: list[str] | None = None) -> int:
             store = Store(database.resolve())
 
         if args.command != "demo":
-            def select_executor(session_id):
-                saved = (store.sandbox_config(session_id) or {}) if session_id else {}
+            center = PluginCenter(store, workspace, plugins, load_servers(args.mcp_config, workspace),
+                                  memory=not args.no_memory if args.command == "chat" else args.enable_memory,
+                                  execute=args.allow_exec and tool_profile != "pi" and args.sandbox != "docker",
+                                  disabled_tools=args.disable_tool)
+
+            def select_executor(session_id, session_store=store):
+                saved = (session_store.sandbox_config(session_id) or {}) if session_id else {}
                 if (args.sandbox or saved.get("mode")) != "docker":
                     return LocalExecutor() if args.sandbox == "local" else None
                 image = args.sandbox_image or saved.get("image") or DEFAULT_DOCKER_IMAGE
                 excluded = (args.env_file,) if args.env_file else ()
                 return DockerExecutor(image, excluded_paths=excluded)
 
+            if args.command == "gui":
+                from .gui import Workbench, serve
+
+                def make_agent(db, session_id, **callbacks):
+                    return Agent(model, workspace, db, policy, limits, plugins,
+                                 enable_delegate=not args.no_delegate, disabled_tools=args.disable_tool,
+                                 enable_bash=enable_bash, tool_profile=tool_profile, enable_memory=args.enable_memory,
+                                 executor=select_executor(session_id, db), plugin_center=center, **callbacks)
+
+                return serve(Workbench(workspace, store.path, model.name if model else "", policy, limits,
+                                       make_agent, enable_memory=args.enable_memory, plugin_center=center,
+                                       enable_delegate=not args.no_delegate and tool_profile != "pi"
+                                       and "delegate" not in args.disable_tool), args.port)
             executor = select_executor(sid)
 
         if args.command == "chat":
@@ -564,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
                           disabled_tools=getattr(args, "disable_tool", ()),
                           enable_bash=enable_bash, tool_profile=tool_profile,
                           enable_memory=not args.no_memory, discover_extensions=args.discover_extensions,
-                          executor=executor)
+                          executor=executor, plugin_center=center)
             try:
                 return run_chat(agent, workspace, store, policy, session_id=sid, stream=not args.no_stream,
                                 switch_model=switch_model, select_executor=select_executor)
@@ -586,7 +624,7 @@ def main(argv: list[str] | None = None) -> int:
                       disabled_tools=getattr(args, "disable_tool", ()),
                       enable_bash=enable_bash, tool_profile=tool_profile,
                       enable_memory=getattr(args, "enable_memory", False),
-                      executor=executor)
+                      executor=executor, plugin_center=center)
         try:
             result = agent.run(task, session_id=sid)
         finally:
