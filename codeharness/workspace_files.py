@@ -4,6 +4,10 @@ import hashlib
 from pathlib import Path
 
 
+class ToolError(RuntimeError):
+    pass
+
+
 HIDDEN = {".git", ".venv", "venv", ".idea", ".codeharness", ".ssh", ".aws", "node_modules", "__pycache__"}
 PRIVATE_FILENAMES = {".netrc", ".pypirc", ".npmrc", ".git-credentials"}
 
