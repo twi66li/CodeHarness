@@ -4,6 +4,7 @@ from difflib import unified_diff
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import threading
 from urllib.parse import urlsplit, parse_qs
 
@@ -14,17 +15,27 @@ from .store import Store
 
 def sessions(db, workspace):
     rows = []
-    for row in db.sessions():
-        sid = row["id"]
-        origin = db.branch_origin(sid) or {}
-        meta = db.latest_data(sid, "gui_meta") or {}
-        first = db.db.execute("""SELECT json_extract(data,'$.content') FROM events
-            WHERE session_id=? AND kind='message' AND json_extract(data,'$.role')='user'
-            ORDER BY id LIMIT 1""", (sid,)).fetchone()
-        title = meta.get("title") or origin.get("label") or (first and first[0]) or "未命名会话"
+    local = {}
+    # 利用 (session_id, kind, id) 索引各取一条，避免每个会话单独往返三次。
+    for record in db.db.execute("""
+        SELECT s.*,
+          (SELECT data FROM events WHERE session_id=s.id AND kind='branch_origin' ORDER BY id LIMIT 1) AS origin,
+          (SELECT data FROM events WHERE session_id=s.id AND kind='gui_meta' ORDER BY id DESC LIMIT 1) AS meta,
+          (SELECT json_extract(data,'$.content') FROM events WHERE session_id=s.id AND kind='message'
+           AND json_extract(data,'$.role')='user' ORDER BY id LIMIT 1) AS first_message
+        FROM sessions s ORDER BY updated_at DESC, created_at DESC
+    """):
+        row = dict(record)
+        origin = json.loads(row.pop("origin") or "{}")
+        meta = json.loads(row.pop("meta") or "{}")
+        first = row.pop("first_message")
+        title = meta.get("title") or origin.get("label") or first or "未命名会话"
+        path = row["workspace"]
+        if path not in local:
+            local[path] = Path(path).resolve() == workspace
         rows.append({**row, "title": title.strip().split("\n")[0][:90], "archived": meta.get("archived", False),
-                     "origin": origin.get("from_session"), "local": Path(row["workspace"]).resolve() == workspace})
-    return sorted(rows, key=lambda row: row["updated_at"], reverse=True)
+                     "origin": origin.get("from_session"), "local": local[path]})
+    return rows
 
 
 def edit_diff(args):
@@ -39,7 +50,7 @@ def edit_diff(args):
 def collaboration(db, root):
     """按事件所属会话统计，避免把根会话的共享预算重复计入子任务。"""
     return [dict(row) for row in db.db.execute("""
-        SELECT s.id, s.parent_id, s.status,
+        SELECT s.id, s.parent_id, s.status, s.root_id<>? AS inherited,
             (SELECT substr(json_extract(data,'$.content'),1,120) FROM events
              WHERE session_id=s.id AND kind='message' AND json_extract(data,'$.role')='user'
              ORDER BY id LIMIT 1) AS task,
@@ -52,8 +63,10 @@ def collaboration(db, root):
              AND kind IN ('tool_started','tool_finished') ORDER BY id DESC LIMIT 1) AS last_tool
         FROM sessions s LEFT JOIN events e ON e.session_id=s.id
             AND e.kind IN ('model_request','usage','tool_finished')
-        WHERE s.root_id=? GROUP BY s.id ORDER BY s.rowid
-    """, (root,))]
+        WHERE s.root_id=? OR s.id IN (
+            SELECT json_extract(data,'$.session_id') FROM events WHERE session_id=? AND kind='inherited_agent'
+        ) GROUP BY s.id ORDER BY s.parent_id IS NOT NULL, s.rowid
+    """, (root, root, root))]
 
 
 def replay(db, sid):
@@ -166,7 +179,8 @@ def manage_memory(mem, sid, body):
 class Workbench:
     def __init__(self, workspace, database, model, policy, limits, make_agent, *, enable_memory=False,
                  plugin_center=None, enable_delegate=True):
-        self.workspace = workspace
+        self.workspace = workspace.resolve()
+        self.key = str(self.workspace)
         self.database = database
         self.make_agent = make_agent
         self.center = plugin_center
@@ -178,22 +192,77 @@ class Workbench:
         self.stop = threading.Event()
         self.job = {"running": False}
         self.worker = None
+        self._lease = None
         with closing(Store(database)) as db, db.db:
             db.db.execute("""CREATE TABLE IF NOT EXISTS gui_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL,
                 position INTEGER NOT NULL, task TEXT NOT NULL, investigation TEXT NOT NULL)""")
-            self.paused = bool(self._pending(db))
+            db.db.execute("""CREATE TABLE IF NOT EXISTS gui_dispatch (
+                workspace TEXT PRIMARY KEY, paused INTEGER DEFAULT 0, claimed INTEGER,
+                task TEXT, sid TEXT, stopping INTEGER DEFAULT 0)""")
+            db.db.execute("BEGIN IMMEDIATE")
+            db.db.execute("INSERT OR IGNORE INTO gui_dispatch(workspace) VALUES (?)", (self.key,))
+            self._recover(db, startup=True)
+
+    def _dispatch(self, db):
+        return db.db.execute("SELECT * FROM gui_dispatch WHERE workspace=?", (self.key,)).fetchone()
+
+    @property
+    def paused(self):
+        with closing(Store(self.database)) as db:
+            return bool(self._dispatch(db)["paused"])
+
+    def _workspace_lock(self):
+        # 独立的 SQLite 写锁不阻塞会话事件，进程退出时由系统释放。
+        directory = self.workspace / ".codeharness"
+        directory.mkdir(exist_ok=True)
+        lock = sqlite3.connect(directory / "gui-run.sqlite3", timeout=0, check_same_thread=False)
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            lock.close()
+            if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                return None
+            raise
+        return lock
+
+    def _recover(self, db, *, startup=False):
+        row = self._dispatch(db)
+        if not row["task"]:
+            if startup and self._pending(db):
+                db.db.execute("UPDATE gui_dispatch SET paused=1 WHERE workspace=?", (self.key,))
+            return
+        lock = self._workspace_lock()
+        if lock is None:
+            return
+        with closing(lock):
+            # 持有工作区锁意味着旧进程已退出。仅恢复尚未建立主会话的排队项。
+            if row["sid"]:
+                db.interrupt_running(row["sid"])
+            db.db.execute("""UPDATE gui_dispatch SET paused=1, claimed=NULL, task=NULL, sid=NULL, stopping=0
+                             WHERE workspace=?""", (self.key,))
 
     def _pending(self, db):
         return [dict(row) for row in db.db.execute(
-            "SELECT id,position,task,investigation FROM gui_queue WHERE workspace=? ORDER BY position",
-            (str(self.workspace),))]
+            """SELECT id,position,task,investigation FROM gui_queue WHERE workspace=?
+               AND id IS NOT (SELECT claimed FROM gui_dispatch WHERE workspace=?) ORDER BY position""",
+            (self.key, self.key))]
 
     def state(self):
         with self.lock, closing(Store(self.database)) as db:
-            rows = sessions(db, self.workspace)
-            return {**self.config, "sessions": rows, "job": self.job.copy(),
-                    "queue": self._pending(db), "paused": self.paused,
+            info = self._dispatch(db)
+            job = self.job.copy()
+            if info["task"] and not job["running"]:
+                with db.db:
+                    db.db.execute("BEGIN IMMEDIATE")
+                    self._recover(db)
+                    info = self._dispatch(db)
+                if info["task"]:
+                    job = {"running": True, "task": info["task"], "id": info["sid"], "text": ""}
+            if job["running"]:
+                job["stopping"] = bool(info["stopping"])
+            return {**self.config, "sessions": sessions(db, self.workspace), "job": job,
+                    "queue": self._pending(db), "paused": bool(info["paused"]),
                     "memory": self.center.enabled("memory") if self.center else self.config["memory"],
                     "disabled": sorted(self.center.disabled) if self.center else []}
 
@@ -208,31 +277,55 @@ class Workbench:
         if investigation and (not self.config["delegate"] or text.startswith("/")):
             raise ValueError("只读调查需要可委派的模型，且主任务不能是插件命令。")
 
-    def _schedule(self, db):
-        if self.paused or self.job["running"]:
+    def _schedule(self, db, *, sid=None, text=None):
+        if self.job["running"]:
             return
+        item = None
         with db.db:
             db.db.execute("BEGIN IMMEDIATE")
-            pending = self._pending(db)
-            if not pending:
+            info = self._dispatch(db)
+            if text is None:
+                if info["task"] or info["paused"] or not (pending := self._pending(db)):
+                    return
+                item = pending[0]
+                text = item["task"]
+                try:
+                    self._validate(text, item["investigation"])
+                except ValueError as exc:
+                    db.db.execute("UPDATE gui_dispatch SET paused=1 WHERE workspace=?", (self.key,))
+                    self.job["error"] = str(exc)
+                    return
+            lease = self._workspace_lock()
+            if lease is None:
+                if not item:
+                    raise ValueError("另一个工作台正在执行任务")
+                db.db.execute("UPDATE gui_dispatch SET paused=1 WHERE workspace=?", (self.key,))
                 return
-            item = pending[0]
-            try:
-                self._validate(item["task"], item["investigation"])
-            except ValueError as exc:
-                self.paused = True
-                self.job["error"] = str(exc)
-                return
-            # 先持久化出队，异常退出后不重放可能已有副作用的任务。
-            db.db.execute("DELETE FROM gui_queue WHERE id=?", (item["id"],))
-        self._start(None, item["task"], item["investigation"])
+            db.db.execute("UPDATE gui_dispatch SET claimed=?,task=?,sid=?,stopping=0 WHERE workspace=?",
+                          (item["id"] if item else None, text[:120], sid, self.key))
+        self._lease = lease
+        try:
+            self._start(sid, text, item["investigation"] if item else "")
+        except Exception:
+            self.job.update(running=False, status="error")
+            self._release(db, failed=True)
+            raise ValueError("工作线程启动失败，队列已暂停。") from None
+
+    def _release(self, db, failed):
+        with db.db, closing(self._lease):
+            self._lease = None
+            db.db.execute("BEGIN IMMEDIATE")
+            if failed and self.job["id"]:
+                db.interrupt_running(self.job["id"])
+            db.db.execute("""UPDATE gui_dispatch SET claimed=NULL, task=NULL, sid=NULL, stopping=0,
+                paused=paused OR ((? OR stopping) AND EXISTS(SELECT 1 FROM gui_queue WHERE workspace=?))
+                WHERE workspace=?""", (failed, self.key, self.key))
 
     def _queue_action(self, db, body):
         action = body.get("action")
-        if action == "pause":
-            self.paused = True
-        elif action == "resume":
-            self.paused = False
+        if action in {"pause", "resume"}:
+            with db.db:
+                db.db.execute("UPDATE gui_dispatch SET paused=? WHERE workspace=?", (action == "pause", self.key))
         elif action == "add":
             task = body["text"].strip()
             investigation = body.get("investigation", "").strip()
@@ -240,7 +333,7 @@ class Workbench:
             with db.db:
                 db.db.execute("""INSERT INTO gui_queue(workspace,position,task,investigation)
                     SELECT ?,coalesce(max(position),0)+1,?,? FROM gui_queue WHERE workspace=?""",
-                    (str(self.workspace), task, investigation, str(self.workspace)))
+                    (self.key, task, investigation, self.key))
         elif action in {"up", "down", "cancel"}:
             with db.db:
                 db.db.execute("BEGIN IMMEDIATE")
@@ -273,6 +366,12 @@ class Workbench:
         def observe(kind, data):
             with self.lock:
                 if kind == "session" and not data["readonly"]:
+                    # 主会话就绪后才出队，随后即使中断也不得自动重放。
+                    with db.db:
+                        db.db.execute("""DELETE FROM gui_queue WHERE workspace=? AND id=(
+                            SELECT claimed FROM gui_dispatch WHERE workspace=?)""", (self.key, self.key))
+                        db.db.execute("UPDATE gui_dispatch SET claimed=NULL,sid=? WHERE workspace=?",
+                                      (data["id"], self.key))
                     self.job["id"] = data["id"]
                 if kind == "tool" and data["session_id"] == self.job["id"]:
                     self.job["text"] = ""
@@ -285,7 +384,7 @@ class Workbench:
         try:
             with closing(Store(self.database)) as db:
                 with closing(self.make_agent(db, sid, observe=observe, on_delta=delta,
-                                             cancelled=self.stop.is_set)) as agent:
+                                             cancelled=lambda: self.stop.is_set() or self._dispatch(db)["stopping"])) as agent:
                     result = agent.run(text, session_id=sid, initial_investigation=investigation or None)
                     with self.lock:
                         self.job["status"] = result.status
@@ -295,10 +394,9 @@ class Workbench:
         finally:
             with self.lock, closing(Store(self.database)) as db:
                 self.job.update(running=False, text="")
-                if self.stop.is_set() or self.job.get("status") not in {"completed", "verified"}:
-                    if self._pending(db):
-                        self.paused = True
-                else:
+                failed = self.stop.is_set() or self.job.get("status") not in {"completed", "verified"}
+                self._release(db, failed)
+                if not failed:
                     self._schedule(db)
 
     def action(self, path, body):
@@ -307,12 +405,15 @@ class Workbench:
             if path == "/api/queue":
                 return self._queue_action(db, body)
             if path == "/api/stop":
-                if not self.job["running"] or self.job["id"] != sid:
-                    raise ValueError("任务已经结束或会话已切换")
-                self.stop.set()
-                self.job["stopping"] = True
+                with db.db:
+                    if not db.db.execute("""UPDATE gui_dispatch SET stopping=1 WHERE workspace=?
+                            AND task IS NOT NULL AND sid IS ?""", (self.key, sid)).rowcount:
+                        raise ValueError("任务已经结束或会话已切换")
+                if self.job["running"]:
+                    self.stop.set()
+                    self.job["stopping"] = True
                 return {}
-            if self.job["running"]:
+            if self.job["running"] or self._dispatch(db)["task"]:
                 raise ValueError("当前有任务运行中，请等待结束或停止任务")
             if path == "/api/plugins":
                 if not self.center:
@@ -362,7 +463,7 @@ class Workbench:
                 raise ValueError("不支持此操作")
             text = body["text"].strip()
             self._validate(text, "")
-            self._start(sid, text)
+            self._schedule(db, sid=sid, text=text)
             return {"started": True}
 
 
@@ -432,7 +533,7 @@ def serve(app, port):
             server.serve_forever()
         except KeyboardInterrupt:
             with app.lock:
-                app.paused = True
+                app.action("/api/queue", {"action": "pause"})
                 app.stop.set()
             if app.worker:
                 app.worker.join()

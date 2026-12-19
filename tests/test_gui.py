@@ -3,12 +3,14 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 
 from codeharness.demo import DemoModel
-from codeharness.gui import Handler, Workbench, replay
+from codeharness.gui import Handler, Workbench, replay, sessions
 from codeharness.runtime import Agent, Limits
 from codeharness.store import Store
 from codeharness.tools import Policy
@@ -29,6 +31,90 @@ class GuiTests(unittest.TestCase):
 
     def queue(self, action, **params):
         return self.app.action("/api/queue", {"action": action, **params})
+
+    def test_instances_share_queue_pause_and_exclusive_execution(self):
+        other = Workbench(self.root, self.database, self.model.name, self.policy, Limits(), self.make_agent)
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def reply(messages, *args, **kw):
+            calls.append(messages[-1]["content"])
+            entered.set()
+            release.wait(5)
+            return DemoModel.text("完成")
+
+        self.model.complete = reply
+        self.queue("pause")
+        self.queue("add", text="A")
+        other.action("/api/queue", {"action": "add", "text": "B"})
+        self.assertIsNone(other.worker)
+        self.assertTrue(other.state()["paused"])
+        self.queue("resume")
+        try:
+            self.assertTrue(entered.wait(3))
+            self.assertEqual(other.state()["job"]["task"], "A")
+            other.action("/api/queue", {"action": "resume"})
+            self.assertIsNone(other.worker)
+            with self.assertRaises(ValueError):
+                other.action("/api/run", {"text": "抢占"})
+            other.action("/api/queue", {"action": "pause"})
+        finally:
+            release.set()
+            self.app.worker.join(5)
+        self.assertEqual(calls, ["A"])
+        other.action("/api/queue", {"action": "resume"})
+        other.worker.join(5)
+        self.assertEqual(calls, ["A", "B"])
+
+    def test_startup_failure_keeps_task_for_explicit_resume(self):
+        def broken(*args, **kw):
+            raise RuntimeError("fixture")
+
+        self.app.make_agent = broken
+        self.queue("add", text="保留原任务", investigation="保留调查")
+        self.app.worker.join(5)
+        other = Workbench(self.root, self.database, self.model.name, self.policy, Limits(), self.make_agent)
+        state = other.state()
+        self.assertTrue(state["paused"])
+        self.assertFalse(state["sessions"])
+        item, = state["queue"]
+        self.assertEqual((item["task"], item["investigation"]), ("保留原任务", "保留调查"))
+        self.model.complete = lambda *a, **kw: DemoModel.text("已恢复")
+        other.action("/api/queue", {"action": "resume"})
+        other.worker.join(5)
+        self.assertEqual(other.job["status"], "completed")
+        self.assertFalse(other.state()["queue"])
+
+    def test_process_exit_after_session_start_never_requeues_active_work(self):
+        script = """
+import os, sys
+from pathlib import Path
+from codeharness.demo import DemoModel
+from codeharness.gui import Workbench
+from codeharness.runtime import Agent, Limits
+from codeharness.tools import Policy
+
+root, database = map(Path, sys.argv[1:])
+model = DemoModel()
+model.complete = lambda *args, **kwargs: os._exit(23)
+app = Workbench(root, database, model.name, Policy(), Limits(),
+                lambda db, sid, **kw: Agent(model, root, db, **kw))
+app.action('/api/queue', {'action': 'resume'})
+app.worker.join()
+"""
+        self.queue("pause")
+        self.queue("add", text="已启动")
+        self.queue("add", text="等待中")
+        process = subprocess.run([sys.executable, "-B", "-c", script, str(self.root), str(self.database)],
+                                 cwd=Path(__file__).resolve().parents[1], timeout=15)
+        self.assertEqual(process.returncode, 23)
+        state = self.app.state()
+        self.assertTrue(state["paused"])
+        self.assertEqual([t["task"] for t in state["queue"]], ["等待中"])
+        session, = state["sessions"]
+        self.assertEqual((session["title"], session["status"]), ("已启动", "interrupted"))
+        with closing(Store(self.database)) as db:
+            self.assertEqual(db.latest_data(session["id"], "status")["status"], "interrupted")
 
     def test_queue_persists_isolated_paused_and_executes_in_selected_order(self):
         self.queue("pause")
@@ -96,6 +182,45 @@ class GuiTests(unittest.TestCase):
         self.assertIn("委派", self.app.job["error"])
         self.assertEqual(len(self.app.state()["queue"]), 1)
         self.assertIsNone(self.app.worker)
+
+    def test_fork_keeps_prior_investigations_without_copying_usage_or_future_work(self):
+        replies = iter([DemoModel.text("调查结果"), DemoModel.text("首次总结"),
+                        DemoModel.call("delegate", {"task": "后续调查"}), DemoModel.text("补充结果"),
+                        DemoModel.text("再次总结")])
+        self.model.complete = lambda *args, **kw: next(replies)
+        with closing(Store(self.database)) as db, closing(self.make_agent(db, None)) as agent:
+            root = agent.run("主任务", initial_investigation="首次调查").session_id
+            agent.run("继续", session_id=root)
+            first = db.turns(root)[0]["event_id"]
+            branch = db.fork(root)
+            view = replay(db, branch)
+            self.assertEqual([a["task"] for a in view["agents"]], ["主任务", "首次调查", "后续调查"])
+            self.assertTrue(all(a["inherited"] for a in view["agents"][1:]))
+            self.assertEqual(view["usage"]["requests"], 0)
+            for sid in (db.fork(root, first), db.fork(branch, db.turns(branch)[0]["event_id"])):
+                view = replay(db, sid)
+                main, child = view["agents"]
+                self.assertEqual(main["id"], sid)
+                self.assertEqual(child["task"], "首次调查")
+                self.assertEqual([s["text"] for s in view["steps"] if s["kind"] == "user"], ["主任务"])
+                self.assertEqual([s["child"] for s in view["steps"] if s.get("child")], [child["id"]])
+
+    def test_session_list_loads_metadata_in_one_query(self):
+        with closing(Store(self.database)) as db:
+            for i in range(100):
+                sid = db.create(self.root, "demo")
+                db.append(sid, "message", {"role": "user", "content": f"任务{i}\n正文"})
+            db.append(sid, "gui_meta", {"title": "旧标题"})
+            db.append(sid, "gui_meta", {"title": "新标题", "archived": True})
+            queries = []
+            db.db.set_trace_callback(queries.append)
+            rows = sessions(db, self.root)
+            self.assertEqual(len(queries), 1)
+            self.assertEqual(len(rows), 100)
+            row = next(r for r in rows if r["id"] == sid)
+            self.assertTrue(row["archived"])
+            self.assertEqual(row["title"], "新标题")
+            self.assertIn("任务0", {r["title"] for r in rows})
 
     def test_replay_uses_recorded_edit_not_current_file_or_private_messages(self):
         with closing(Store(self.database)) as db:

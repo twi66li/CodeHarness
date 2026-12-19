@@ -154,9 +154,19 @@ class Store:
 
     def status(self, sid: str, status: str):
         with self.db:
-            self.db.execute("UPDATE sessions SET status=?,updated_at=? WHERE id=?", (status, now(), sid))
-            self.db.execute("INSERT INTO events(session_id,time,kind,data) VALUES (?,?,?,?)",
-                            (sid, now(), "status", json.dumps({"status": status})))
+            self._write_status(sid, status)
+
+    def _write_status(self, sid, status):
+        stamp = now()
+        self.db.execute("UPDATE sessions SET status=?,updated_at=? WHERE id=?", (status, stamp, sid))
+        self.db.execute("INSERT INTO events(session_id,time,kind,data) VALUES (?,?,?,?)",
+                        (sid, stamp, "status", json.dumps({"status": status})))
+
+    def interrupt_running(self, root):
+        """与调度记录一起提交，保留已完成的主、子任务状态。"""
+        running = self.db.execute("SELECT id FROM sessions WHERE root_id=? AND status='running'", (root,))
+        for row in running.fetchall():
+            self._write_status(row["id"], "interrupted")
 
     def latest_data(self, sid: str, kind: str) -> dict | None:
         row = self.db.execute("SELECT data FROM events WHERE session_id=? AND kind=? ORDER BY id DESC LIMIT 1",
@@ -390,12 +400,22 @@ class Store:
             "from_event_id": selected[-1]["id"],
             "label": label.strip(),
         })
+        # 按子会话首次出现的时间插入引用。再次分叉时仍能应用回合截止点，不复制历史用量。
+        children = self.db.execute("""
+            SELECT s.id, min(e.id) AS first_event FROM sessions s JOIN events e ON e.session_id=s.id
+            WHERE s.parent_id=? AND e.id<=? GROUP BY s.id ORDER BY first_event DESC
+        """, (sid, cutoff)).fetchall()
         copy_kinds = {"baseline", "message", "analysis", "plan", "skill_loaded", "skill_injected", "sandbox_config",
+                      "initial_investigation", "inherited_agent",
                       "compact_checkpoint", "checkpoint", "verification", "tool_started", "tool_finished"}
         for event in selected:
+            while children and children[-1]["first_event"] <= event["id"]:
+                self.append(new_sid, "inherited_agent", {"session_id": children.pop()["id"]})
             kind, data = event["kind"], event["data"]
             if kind == "message":
                 remap_message(data)
+            elif kind in {"analysis", "plan"}:
+                data["inherited"] = True
             elif kind == "compact_checkpoint":
                 for message in data["messages"]:
                     remap_message(message)

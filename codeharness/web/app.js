@@ -33,7 +33,7 @@ function icon(name) {
 document.querySelectorAll('[data-icon]').forEach(e => e.innerHTML=icon(e.dataset.icon));
 const esc = v => String(v ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const labels = {verified:'验证通过',unverified:'未验证',completed:'已完成',running:'运行中',cancelled:'已停止',
-  error:'出错',budget_exhausted:'预算耗尽',timeout:'超时',stalled:'停滞',created:'新建'};
+  error:'出错',interrupted:'已中断',budget_exhausted:'预算耗尽',timeout:'超时',stalled:'停滞',created:'新建'};
 const tools = {delegate:'委派调查',read_file:'读取文件',run_tests:'运行测试',edit_file:'编辑文件',apply_patch:'应用补丁',
   write_file:'写入文件',search:'搜索代码',find_references:'查找引用',outline_file:'查看大纲',read_symbol:'读取符号',
   git_status:'查看 Git 状态',git_diff:'查看差异',list_files:'列出文件',bash:'执行命令'};
@@ -261,12 +261,13 @@ function agentTree(heading) {
   const agents=session?.agents;
   if(replaying||!agents?.length) return '';
   const children=agents.filter(a=>a.parent_id);
-  const waiting=children.some(a=>a.status==='running');
+  const waiting=children.some(a=>!a.inherited&&a.status==='running');
   const node=a=>{
     const child=!!a.parent_id;
     const status=!child&&waiting&&a.status==='running'?'<span class="badge accent">等待调查</span>':badge(a.status);
     return '<button class="agentNode'+(child?' child':'')+(a.id===sid?' selected':'')+'" data-session="'+esc(a.id)+'" title="'+esc(a.task)+'">'+
-      '<span>'+icon(child?'branch':'cube')+(child?'只读调查':'主任务')+status+'</span>'+
+      '<span>'+icon(child?'branch':'cube')+(a.inherited?'来源调查':child?'只读调查':'主任务')+status+'</span>'+
+      (a.inherited?'<small>继承自原会话 · 不计入本分支用量</small>':'')+
       '<b>'+esc(a.task||'正在创建会话')+'</b><small>'+fmt(a.requests)+' 次请求 · '+(a.estimated?'≈ ':'')+fmt(a.tokens)+' Token</small>'+
       (a.last_tool?'<small>已完成 '+fmt(a.tools)+' 次工具调用 · 最近 '+esc(tools[a.last_tool]||a.last_tool)+'</small>':'')+'</button>';
   };
@@ -277,7 +278,7 @@ function inspector(steps) {
   const usage=replaying?{input_tokens:calls.reduce((n,s)=>n+s.input,0),output_tokens:calls.reduce((n,s)=>n+s.output,0),
     requests:calls.length,estimated:calls.some(s=>s.estimated)}:session?.usage||{};
   if(replaying) for(const s of steps) {
-    if(!s.analysis) continue;
+    if(!s.analysis||s.analysis.inherited) continue;
     for(const key of ['input_tokens','output_tokens','requests']) usage[key]+=s.analysis.usage[key];
     usage.estimated ||= s.analysis.usage.estimated;
   }
