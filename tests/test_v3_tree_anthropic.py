@@ -253,7 +253,7 @@ class V3TreeAndAnthropicTests(unittest.TestCase):
 
         env = {"ANTHROPIC_BASE_URL": "https://anthropic.example", "ANTHROPIC_API_KEY": "anthropic-key",
                "CODEHARNESS_API_KEY": "openai-key"}
-        with patch.dict("codeharness.cli.os.environ", env, clear=True), patch("codeharness.cli.run_chat", check_switch):
+        with patch("codeharness.cli.os.environ", env), patch("codeharness.cli.run_chat", check_switch):
             status = main(["chat", "--workspace", str(self.workspace), "--model", "initial",
                            "--base-url", "https://openai.example/v1"])
         self.assertEqual(status, 0)
