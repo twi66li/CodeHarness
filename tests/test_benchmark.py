@@ -53,6 +53,8 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(fingerprint(task), fingerprint(copy))
         self.assertEqual(set(task.reference), {"orders/pipeline.py", "accounting/reconcile.py"})
         self.assertNotIn("委派", task.prompt)
+        self.assertIn("status='rejected'", task.prompt)
+        self.assertIn("missing_in_ledger", task.prompt)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             verifier = root / "acceptance.py"
@@ -66,6 +68,22 @@ class BenchmarkTests(unittest.TestCase):
             output = root / "bench"
             with redirect_stdout(StringIO()):
                 self.assertEqual(main(["--mode", "fixtures", "--task", task.id, "--output", str(output)]), 0)
+
+    def test_hidden_acceptance_rejects_broken_batch_rules_even_if_public_test_is_replaced(self):
+        from codeharness.benchmark import materialize, prepare_case
+        from codeharness.benchmark_large import large_tasks
+
+        task = large_tasks()[0]
+        with tempfile.TemporaryDirectory() as temp:
+            workspace, verifier, _ = prepare_case(task, Path(temp))
+            changes = dict(task.reference)
+            target = next(name for name, text in changes.items() if "def batch_adjustments" in text)
+            changes[target] += "\ndef batch_adjustments(record): return []\n"
+            changes["tests/test_batch_profiles.py"] = ""
+            materialize(workspace, changes)
+            check = acceptance(workspace, verifier)
+            self.assertFalse(check["passed"])
+            self.assertIn("test_batch_adjustments", check["output"])
 
     def test_large_tasks_have_deterministic_size_and_long_changed_modules(self):
         from codeharness.benchmark import materialize
@@ -299,6 +317,16 @@ class BenchmarkTests(unittest.TestCase):
                 public = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"],
                                         cwd=workspace, capture_output=True, timeout=15)
                 self.assertEqual(public.returncode, 0, (row["task"], public.stdout, public.stderr))
+
+    def test_directed_investigation_shares_budget_and_reports_three_variants(self):
+        with tempfile.TemporaryDirectory() as temp:
+            report = run_suite(TASKS[:1], Path(temp) / "bench", model=TextOnlyModel(),
+                               limits=Limits(max_requests=2, max_tokens=20000),
+                               variants=("no-delegate", "delegate", "directed"), total_requests=6, total_tokens=60000)
+        self.assertEqual([c["diagnostics"]["delegate_calls"] for c in report["cases"]], [0, 0, 1])
+        self.assertEqual([c["usage"]["requests"] for c in report["cases"]], [1, 1, 2])
+        stats = report["statistics_by_model"]["test-double"]
+        self.assertEqual(stats["directed_vs_no_delegate"]["pairs"], 1)
 
     def test_diagnostics_count_delegate_calls(self):
         class DelegateOnceModel:

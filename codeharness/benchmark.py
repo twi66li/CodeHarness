@@ -113,13 +113,19 @@ def repeat_statistics(cases: list[dict], repeats: int) -> dict:
             "seconds": distribution(row["seconds"] for row in selected if "seconds" in row),
         }
 
-    paired = []
-    for task in sorted({row["task"] for row in rows}):
-        keys = list(product((task,), ("delegate", "no-delegate"), range(1, repeats + 1)))
-        if all(key in outcomes for key in keys):
-            paired.append(mean(outcomes[key] for key in keys[:repeats]) - mean(outcomes[key] for key in keys[repeats:]))
-    return {"variants": variants, "paired": {"tasks": len(paired), "pairs": len(paired) * repeats,
-            "success_rate_delta": mean(paired) if paired else None, "bootstrap_95ci": bootstrap_interval(paired)}}
+    def paired_delta(treatment):
+        paired = []
+        for task in sorted({row["task"] for row in rows}):
+            keys = list(product((task,), (treatment, "no-delegate"), range(1, repeats + 1)))
+            if all(key in outcomes for key in keys):
+                paired.append(mean(outcomes[key] for key in keys[:repeats]) - mean(outcomes[key] for key in keys[repeats:]))
+        return {"tasks": len(paired), "pairs": len(paired) * repeats,
+                "success_rate_delta": mean(paired) if paired else None, "bootstrap_95ci": bootstrap_interval(paired)}
+
+    result = {"variants": variants, "paired": paired_delta("delegate")}
+    if "directed" in variants:
+        result["directed_vs_no_delegate"] = paired_delta("directed")
+    return result
 
 
 def bootstrap_interval(deltas: list[float]) -> list[float] | None:
@@ -224,8 +230,12 @@ def run_case(task: Task, variant: str, output: Path, directory: Path, model: Mod
     else:
         store = Store(directory / "state.sqlite3")
         try:
+            investigation = None
+            if variant == "directed":
+                investigation = "仅调查以下任务中的第一个独立问题，返回文件、根因与验证建议，其他问题留给主任务。\n" + task.prompt
             result = Agent(model, workspace, store, Policy(allow_write=True, allow_exec=True), limits,
-                           enable_delegate=variant == "delegate", disabled_tools=disabled_tools).run(task.prompt)
+                           enable_delegate=variant != "no-delegate", disabled_tools=disabled_tools).run(
+                               task.prompt, initial_investigation=investigation)
             evidence = diagnostics(store)
         finally:
             store.close()
@@ -252,8 +262,10 @@ def run_suite(tasks: tuple[Task, ...], output: Path, *, model: Model | None = No
     if model is not None:
         if total_requests is None or total_tokens is None or min(total_requests, total_tokens) < 1:
             raise ValueError("真实模型评测必须明确总请求和 Token 预算")
-        if not variants or len(set(variants)) != len(variants) or set(variants) - {"delegate", "no-delegate"}:
+        if not variants or len(set(variants)) != len(variants) or set(variants) - {"delegate", "no-delegate", "directed"}:
             raise ValueError("无效的消融选项")
+        if "directed" in variants and "delegate" in disabled_tools:
+            raise ValueError("主动委派需要启用 delegate 工具")
         slots = len(variants) * repeats
         if total_requests < limits.max_requests * slots or total_tokens < limits.max_tokens * slots:
             raise ValueError("总预算不足以完整运行至少一组固定预算的任务")
@@ -383,7 +395,8 @@ def main(argv: list[str] | None = None) -> int:
     selection.add_argument("--task", action="append",
                            choices=tuple(task.id for task in ALL_TASKS) + LARGE_TASK_IDS + INVESTIGATION_TASK_IDS,
                            help="仅运行指定任务，可重复指定多个任务")
-    parser.add_argument("--variants", choices=("delegate", "no-delegate", "both"), default="delegate")
+    parser.add_argument("--variants", choices=("delegate", "no-delegate", "both", "directed", "all"),
+                        default="delegate", help="directed 预先委派第一个问题，all 对照禁用、自主、主动三组")
     parser.add_argument("--repeats", type=int, default=1, help="真实模型评测的重复轮数")
     parser.add_argument("--disable-tool", action="append", default=[], metavar="NAME", help="禁用一个工具，可重复")
     parser.add_argument("--output", type=Path, help="新建报告目录；默认 .codeharness/benchmarks/<id>")
@@ -423,7 +436,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.model_pool:
             raise ValueError("模型池只用于真实模型评测")
         output = args.output or Path(".codeharness/benchmarks") / uuid.uuid4().hex[:10]
-        variants = ("delegate", "no-delegate") if args.variants == "both" else (args.variants,)
+        variants = {"both": ("delegate", "no-delegate"), "all": ("no-delegate", "delegate", "directed")}.get(
+            args.variants, (args.variants,))
         suite_map = {"core": TASKS[:5], "full": TASKS, "multi": MULTI_TASKS}
         if args.task:
             candidates = ALL_TASKS + (large_tasks() if set(args.task).intersection(LARGE_TASK_IDS) else ())

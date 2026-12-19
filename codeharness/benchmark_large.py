@@ -106,7 +106,10 @@ def large_tasks(seed: int = 20261123) -> tuple[Task, ...]:
             prompt = "发票总价必须包含运费并使用 Decimal。保留现有总价与分币舍入接口，两处均使用 ROUND_HALF_UP，负金额也适用。"
         else:
             prompt = f"修复以下业务规则，并运行测试确认现有行为保持正常：{task.prompt.split('：', 1)[1]}"
-        result.append(Task(LARGE_TASK_IDS[index], prompt, files, reference, task.acceptance))
+        # Run a frozen copy outside the agent workspace, even if public tests are edited.
+        acceptance = (task.acceptance + "\n" + files["tests/test_batch_profiles.py"]
+                      + "\nBatchProfiles().test_historical_behavior()\nBatchProfiles().test_batch_adjustments()\n")
+        result.append(Task(LARGE_TASK_IDS[index], prompt, files, reference, acceptance))
     return tuple(result)
 
 
@@ -130,7 +133,8 @@ def investigation_tasks() -> tuple[Task, ...]:
         files.update({located(path): source(text) for path, text in baseline.items()})
         reference[located(broken)] = source(task.reference[broken])
         checks.append(source(task.acceptance))
-    prompt = ("修复两个独立业务问题，并运行现有测试。库存不足时订单必须被拒绝，"
+    prompt = ("修复两个独立业务问题，并运行现有测试。库存不足时订单必须返回 status='rejected' 的字典，"
               "不得确认订单或留下 confirmed 审计事件；库存充足的订单流程继续有效。"
-              "财务对账须同时报告账本缺失、外部记录缺失和金额不符，按 ref 升序排列。")
+              "财务对账须同时报告账本缺失（missing_in_ledger）、外部记录缺失（missing_in_external）"
+              "和金额不符（amount_mismatch），按 ref 升序排列。")
     return (Task(INVESTIGATION_TASK_IDS[0], prompt, files, reference, "\n".join(checks)),)
