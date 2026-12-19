@@ -4,10 +4,11 @@
 
 使用纯 Python 标准库实现的可扩展编码 Agent 运行时与独立评测底座。要求 Python 3.11+，运行时零第三方依赖。
 
-[English](README.en.md)
+[English](README.en.md) · [工作台使用指南](#工作台使用指南)
 
 ## 核心特性
 
+- **本地工作台**支持会话回放、代码审查、Python 影响分析、测试与计划管理。通过插件中心授权本地 MCP 工具，在任务中心安排执行顺序并查看主任务与只读子任务的协作记录。
 - **统一执行循环与预算治理**：主任务与只读探索子任务共享执行循环和请求 / Token / 时间三维预算；内置 EMA 动态 Token 校准器、429/5xx 分类错误与退避重试、输出截断恢复、连续重复操作 `stalled` 熔断，以及 `ModelPool` 多模型额度台账与耗尽自动切换。
 - **双协议与流式交互**：原生适配 OpenAI Chat Completions 兼容接口与 Anthropic Messages 协议，支持 SSE 流式输出（含 `reasoning_content` 与 `reasoning_effort`）；同时提供本地交互式 `chat` 模式（支持 `/compact`、`/tree`、`/fork`、`/switch`、`/model`、`!命令`）与无头批处理 `run` / `resume` 模式，并支持精简 4 工具 `pi` 模式。
 - **工具门控与可选 Docker 沙箱**：工作区路径边界校验与敏感凭据文件过滤、Hooks 不可绕过的 `Policy` 权限门控、测试子进程环境变量白名单、Git Worktree 隔离（`--isolate`），以及可选 `--sandbox docker` 断网限资源临时容器执行环境。
@@ -21,6 +22,9 @@
 ```mermaid
 flowchart LR
     CLI["cli.py<br/>chat / run / resume / demo / sessions / trace"] --> Agent
+    GUI["gui.py / web<br/>会话回放 · 任务队列 · Agent 协作"] --> Agent
+    GUI --> Plugins["plugins.py / mcp.py<br/>插件开关 · stdio 工具授权"]
+    Plugins --> Reg
     Bench["benchmark.py / eval_oss.py<br/>业务夹具与真实开源仓库评测"] --> Agent
     Bench --> Accept["工作区外独立验收<br/>unittest / pytest / LLM Judge"]
 
@@ -51,7 +55,10 @@ flowchart LR
 | `context.py` / `tokens.py` | 系统提示、`AGENTS.md` 与 `SKILL.md` 按需加载、稳定前缀历史压缩、Token 估算与 EMA 校准 |
 | `store.py` | SQLite（WAL）追加事件、`blobs` 内容寻址去重、差量检查点、产物分页、`repair_pending` 恢复与会话分支树 |
 | `extensions.py` / `memory.py` | `ExtensionAPI` 生命周期钩子与插件加载、L1 置顶 / L2 SQLite FTS5+TTL / L3 Markdown 三层会话记忆 |
-| `cli.py` | `chat` / `run` / `resume` / `demo` / `sessions` / `trace` 命令行入口、Git Worktree 隔离 |
+| `cli.py` | `gui` / `chat` / `run` / `resume` / `demo` / `sessions` / `trace` 命令行入口、Git Worktree 隔离 |
+| `gui.py` / `web/` | 本机 HTTP 服务、会话管理与回放、协作树、持久化串行队列 |
+| `review.py` / `impact.py` / `testing.py` / `planning.py` | 缺陷复核、Python 调用关系分析、测试选择与执行、会话计划 |
+| `plugins.py` / `mcp.py` | 插件启停、本地 stdio 服务发现与逐项授权 |
 | `benchmark.py` / `benchmark_tasks.py` / `benchmark_large.py` | 内置 19 题独立验收业务基准、委派消融与同模型配对统计比较 |
 | `eval_oss.py` / `eval_oss_tasks.json` | 真实开源仓库 Issue/PR 评测套件（12 Fix F2P/P2P 验收 + 8 Review LLM-as-a-Judge） |
 
@@ -135,6 +142,80 @@ python -m codeharness trace SESSION_ID --workspace D:/your/repo --timeline --jso
 2026-11-27T04:15:11+00:00  tool_finished  turn=1 name=list_files call_id=call_1 duration_ms=12 ok=True
 2026-11-27T04:15:24+00:00  result         status=verified verification=passed
 ```
+
+## 工作台使用指南
+
+### 1. 启动工作台，管理和回放会话
+
+在 CodeHarness 仓库根目录运行下面一条命令。默认工作区是当前目录，添加 `--workspace D:/your/repo` 可切换到其他项目。下文的文件路径以 CodeHarness 自身为例。
+
+```powershell
+# 无需配置模型即可浏览会话、分析 Python 文件和手动规划
+python -m codeharness gui
+
+# 配置好 .env 后，启用模型、项目记忆和测试执行
+python -m codeharness gui --env-file .env --enable-memory --allow-exec
+```
+
+打开 [本地工作台](http://127.0.0.1:8765/)。端口被占用时可加 `--port 0`，访问终端打印的地址。切换启动参数前用 `Ctrl+C` 停止原服务。
+
+- **左栏**可以新建、搜索会话和查看归档。选中会话后，用标题旁的菜单重命名、归档或恢复。
+- **中栏**切换“执行回放”，拖动进度条或逐步查看已记录的工具调用。回放不会再次执行工具。从完整回答处分叉可以尝试另一种方案，分支共享工作区文件。
+- **右栏**显示协作关系、Token 用量、文件差异和测试结果。窄屏可用右上角按钮展开“执行详情”。
+
+GUI 默认关闭文件写入工具、代码执行和项目记忆。`--allow-write` 开放写入工具，`--allow-exec` 允许执行测试等项目代码。即使未开启写入工具，测试和外部程序也可能修改本机文件。
+
+### 2. 审查变更，追踪影响
+
+在输入框上方选择“代码审查”或“影响分析”，也可以在工作台或 `chat` 中直接发送命令。
+
+| 命令 | 使用场景 |
+| --- | --- |
+| `/review` | 将相对 `HEAD` 的已跟踪变更交给模型，只读调查并逐项复核候选缺陷。包含已暂存和未暂存的改动，新文件需先暂存。 |
+| `/review codeharness/runtime.py` | 只审查指定路径的变更。差异过大时可用文件或目录缩小范围。 |
+| `/impact` | 从当前 Git 变更出发，在本地分析 Python 符号、调用方和相关测试。 |
+| `/impact codeharness/runtime.py` | 即使文件没有改动也可分析。静态分析可能遗漏动态调用，不调用模型，也不执行测试。 |
+
+### 3. 选择测试，跟踪计划
+
+发送 `/test` 预览根据变更推荐的测试。也可以发送 `/test tests/test_gui.py` 预览指定文件，再用 `/test run tests/test_gui.py` 执行。默认使用 `unittest`，已安装 pytest 时可用 `/test run pytest tests/test_gui.py`。执行需要授权，多个目标按顺序运行，首次失败即停止。
+
+在同一会话中逐行发送以下命令即可离线管理计划。配置模型后，也可以直接发送 `/plan 改进工作台的会话搜索` 让模型拆解目标。
+
+```text
+/plan list 复现问题 | 修改实现 | 运行回归测试
+/plan start 1
+/plan done 1
+/plan
+```
+
+`/plan add 补充边界用例` 可追加步骤，`/plan todo 1` 可将第 1 步改回待办。更新计划只记录进度，需要自动执行的任务请加入“任务中心”。
+
+### 4. 检查上下文，管理项目记忆
+
+打开“上下文”查看消息组成、已加载的规则与技能，以及上次模型请求引用的记忆。需要缩短历史时，填写希望保留的重点并选择“压缩上下文”。在 `chat` 中可用 `/context` 和 `/compact 保留失败用例`。
+
+使用 `--enable-memory` 启动 GUI 后，在“项目记忆”里搜索、添加或移除记录。**会话置顶**保存当前会话约束，**短期记忆**可跨会话使用并设置过期时间，**长期记忆**按类别写入 Markdown。启用后会自动保存改动摘要，相关记忆可能随之后的请求发送给模型，请勿存入凭据。
+
+### 5. 管理插件，接入本地 MCP 工具
+
+打开“插件中心 → 项目插件”切换内置功能和启动时通过 `--plugin` 指定的 Python 扩展。要体验本地 stdio 工具，可使用仓库中的[示例配置](examples/mcp_demo.json)和[离线服务](examples/mcp_demo.py)，无需模型。
+
+```powershell
+python -m codeharness gui --allow-exec --mcp-config examples/mcp_demo.json
+```
+
+1. 在“插件中心 → MCP 工具”找到 `demo`，点击“连接并发现”。
+2. 查看参数说明，仅开启 `add`。在主会话发送 `/mcp` 查看已授权工具。
+3. 发送 `/mcp mcp__demo__add {"a":19,"b":23}`，应返回 `42`。可在同一面板撤销授权。
+
+MCP 需要本地执行环境、默认工具集和 `--allow-exec`。发现和调用都会启动本机程序，授权后主会话模型可以直接调用该工具。只加载可信配置，勿将密钥写入示例文件。
+
+### 6. 调度任务，查看 Agent 协作
+
+打开“任务中心”，先点“暂停排队任务”，再逐项填写目标并加入队列。用箭头调整顺序，或取消待执行项。点击“恢复执行”后，每项新建一个会话，在同一工作台内串行运行。暂停不打断当前任务，点击“停止”才会请求中断。任务未成功完成或服务重启后，剩余任务保留在队列中，需手动恢复。
+
+配置模型并启用委派后，可为普通任务填写“先委派只读调查”。例如主任务填写“总结测试失败时的处理流程”，调查目标填写“在 codeharness/testing.py 中定位停止条件”。在“执行详情 → Agent 协作”点击主任务或子任务可查看各自的工具记录、请求数和 Token 用量。子任务与主任务共享预算，下方总用量已包含子任务。
 
 ## 扩展、Skills 与模型额度池
 

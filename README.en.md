@@ -4,10 +4,11 @@
 
 An extensible, inspectable coding-agent runtime and independent evaluation harness written in pure Python. Requires Python 3.11+ with zero third-party runtime dependencies.
 
-[中文](README.md)
+[中文](README.md) · [Workbench guide](#workbench-guide)
 
 ## Key Features
 
+- **Local workbench** for session replay, code review, Python impact analysis, test selection and planning. Authorize local MCP tools in the plugin center, queue tasks and inspect how the main agent works with read-only children.
 - **Unified Execution Loop & Budget Control**: Main sessions and read-only delegation workers share one loop and a three-dimensional budget (requests, tokens, wall-clock time), backed by an EMA token calibrator, classified 429/5xx backoff retries, bounded truncation recovery, repeated-tool `stalled` detection, and a multi-model `ModelPool` quota ledger with automatic failover.
 - **Dual Model Protocols & Interactive / Headless Modes**: Native adapters for OpenAI Chat Completions compatible endpoints and Anthropic Messages with SSE streaming (`reasoning_content` and `reasoning_effort` supported). Ships both an interactive `chat` REPL (`/compact`, `/tree`, `/fork`, `/switch`, `/model`, `!command`) and headless `run` / `resume` modes, plus a minimal 4-tool `pi` profile.
 - **Policy Gate & Optional Docker Sandbox**: Case-insensitive workspace path and credential filtering, a `Policy` authorization gate that hooks cannot bypass, subprocess environment allowlisting, Git worktree isolation (`--isolate`), and an optional `--sandbox docker` ephemeral container backend (`--network none`, read-only rootfs, memory/CPU/PID caps).
@@ -21,6 +22,9 @@ An extensible, inspectable coding-agent runtime and independent evaluation harne
 ```mermaid
 flowchart LR
     CLI["cli.py<br/>chat / run / resume / demo / sessions / trace"] --> Agent
+    GUI["gui.py / web<br/>Session replay · Task queue · Agent collaboration"] --> Agent
+    GUI --> Plugins["plugins.py / mcp.py<br/>Plugin settings · stdio tool grants"]
+    Plugins --> Reg
     Bench["benchmark.py / eval_oss.py<br/>Fixtures & Real OSS Benchmarks"] --> Agent
     Bench --> Accept["External Acceptance<br/>unittest / pytest / LLM Judge"]
 
@@ -51,7 +55,10 @@ flowchart LR
 | `context.py` / `tokens.py` | System prompt, `AGENTS.md` and `SKILL.md` loading, cache-friendly stepped compaction, token estimation & EMA calibration |
 | `store.py` | SQLite (WAL) append-only events, `blobs` deduplication, delta checkpoints, paged artifacts, `repair_pending`, branch tree (`fork`/`turns`) |
 | `extensions.py` / `memory.py` | `ExtensionAPI` plugin host & lifecycle hooks, L1 runtime pins / L2 SQLite FTS5+TTL / L3 Markdown memory |
-| `cli.py` | `chat` / `run` / `resume` / `demo` / `sessions` / `trace` CLI entrypoints and Git worktree isolation |
+| `cli.py` | `gui` / `chat` / `run` / `resume` / `demo` / `sessions` / `trace` CLI entrypoints and Git worktree isolation |
+| `gui.py` / `web/` | Loopback HTTP server, session management and replay, agent tree and persistent serial queue |
+| `review.py` / `impact.py` / `testing.py` / `planning.py` | Finding verification, Python call tracing, test selection and execution, session plans |
+| `plugins.py` / `mcp.py` | Plugin controls, local stdio discovery and per-tool authorization |
 | `benchmark.py` / `benchmark_tasks.py` / `benchmark_large.py` | 19 built-in business fixtures, external acceptance runner, ablation & paired bootstrap statistics |
 | `eval_oss.py` / `eval_oss_tasks.json` | Real open-source Issue/PR evaluation suite (12 Fix F2P/P2P + 8 Review LLM-as-a-Judge) |
 
@@ -135,6 +142,80 @@ python -m codeharness trace SESSION_ID --workspace D:/your/repo --timeline --jso
 2026-11-27T04:15:11+00:00  tool_finished  turn=1 name=list_files call_id=call_1 duration_ms=12 ok=True
 2026-11-27T04:15:24+00:00  result         status=verified verification=passed
 ```
+
+## Workbench guide
+
+### 1. Start the workbench and replay a session
+
+Run one of these commands from the CodeHarness repository root. The workspace defaults to the current directory. Add `--workspace D:/your/repo` to work on another project. The paths below refer to CodeHarness itself.
+
+```powershell
+# Browse sessions, analyze Python files and create manual plans without a model
+python -m codeharness gui
+
+# After configuring .env, enable the model, project memory and test execution
+python -m codeharness gui --env-file .env --enable-memory --allow-exec
+```
+
+Open the [local workbench](http://127.0.0.1:8765/). If the port is busy, add `--port 0` and open the URL printed in the terminal. Stop the server with `Ctrl+C` before changing startup options.
+
+- **Left sidebar** — Create and search sessions or browse the archive. Use the menu next to the session title to rename, archive or restore a session.
+- **Center pane** — Select **执行回放** (Replay) to scrub through recorded tool calls or step through them individually. Replay never runs tools again. Fork from a completed reply to try another approach. Forks share the same workspace files.
+- **Right sidebar** — Inspect agent activity, token usage, file diffs and test results. On narrow screens, use the top-right button to open **执行详情** (Execution details).
+
+The GUI starts with file-writing tools, code execution and project memory disabled. `--allow-write` enables file-writing tools. `--allow-exec` allows project code such as tests to run. Tests and external programs can change local files even when file-writing tools are disabled.
+
+### 2. Review changes and trace their impact
+
+Select **代码审查** (Code review) or **影响分析** (Impact analysis) above the composer, or send these commands in the workbench or `chat`.
+
+| Command | When to use it |
+| --- | --- |
+| `/review` | Ask the model to inspect tracked changes against `HEAD` in read-only mode and recheck each candidate defect. Includes staged and unstaged edits. Stage new files first. |
+| `/review codeharness/runtime.py` | Limit review to changes under a path. Choose a file or directory if the diff is too large. |
+| `/impact` | Start from current Git changes and trace Python symbols, callers and related tests locally. |
+| `/impact codeharness/runtime.py` | Analyze a file even if it has no changes. Static analysis may miss dynamic calls. It makes no model requests and runs no tests. |
+
+### 3. Select tests and track a plan
+
+Send `/test` to preview tests suggested by the current changes. To select a specific file, preview it with `/test tests/test_gui.py` and run it with `/test run tests/test_gui.py`. The default runner is `unittest`. If pytest is installed, use `/test run pytest tests/test_gui.py`. Execution requires permission. Multiple targets run in order and stop at the first failure.
+
+Send each line below in the same session to manage a plan offline. With a model configured, you can also send `/plan Improve session search in the workbench` to generate steps.
+
+```text
+/plan list Reproduce the issue | Update the implementation | Run regression tests
+/plan start 1
+/plan done 1
+/plan
+```
+
+Append a step with `/plan add Cover edge cases` or reset step 1 with `/plan todo 1`. Plan updates only track progress. Use the task center to schedule work.
+
+### 4. Inspect context and manage project memory
+
+Open **上下文** (Context) to inspect the message breakdown, loaded rules and skills, and memory sources used in the last model request. To shorten the history, enter what to retain and select **压缩上下文** (Compact context). In `chat`, use `/context` and `/compact Keep the failing test case`.
+
+Start the GUI with `--enable-memory` to search, add and remove entries in **项目记忆** (Project memory). **Session pins** hold constraints for the current session. **Short-term memory** persists across sessions until expiry. **Long-term memory** stores categorized Markdown entries. Enabling memory automatically saves change summaries and may send recalled entries to the model in later requests. Keep credentials out of memory.
+
+### 5. Manage plugins and connect local MCP tools
+
+Open **插件中心 → 项目插件** (Plugin center → Project plugins) to toggle built-in features and Python extensions supplied at startup with `--plugin`. Try local stdio tools without a model using the [sample configuration](examples/mcp_demo.json) and [offline server](examples/mcp_demo.py).
+
+```powershell
+python -m codeharness gui --allow-exec --mcp-config examples/mcp_demo.json
+```
+
+1. Open **插件中心 → MCP 工具** (MCP tools), find `demo` and click **连接并发现** (Connect and discover).
+2. Inspect the parameters and enable only `add`. Send `/mcp` in a main session to list authorized tools.
+3. Send `/mcp mcp__demo__add {"a":19,"b":23}`. The result should be `42`. Revoke access in the same panel.
+
+MCP requires local execution, the default tool profile and `--allow-exec`. Discovery and invocation both start a local process. Once authorized, a tool can be called directly by the model in a main session. Load only trusted configurations and keep secrets out of the example files.
+
+### 6. Schedule tasks and inspect agent collaboration
+
+Open **任务中心** (Task center). Select **暂停排队任务** (Pause queue) before adding tasks one at a time. Use the arrows to reorder pending tasks or cancel an item. Select **恢复执行** (Resume) to run tasks serially in this workbench, each in a new session. Pausing lets the active task finish. Select **停止** (Stop) to request cancellation. After an unsuccessful task or a server restart, pending tasks stay queued until you resume them.
+
+With a model and delegation enabled, use **先委派只读调查** (Delegate a read-only investigation first) for a plain-language task. For example, ask the main agent to summarize how failed tests are handled and the child to locate stop conditions in `codeharness/testing.py`. Under **执行详情 → Agent 协作** (Execution details → Agent collaboration), select either agent to inspect its tool calls, request count and token usage. The agents share a budget. The total below the tree already includes child usage.
 
 ## Extensions, Skills & Model Pool
 
