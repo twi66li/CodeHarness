@@ -10,9 +10,9 @@ An extensible, inspectable coding-agent runtime and independent evaluation harne
 
 - **Local workbench** for session replay, code review, Python impact analysis, test selection and planning. Authorize local MCP tools in the plugin center, queue tasks and inspect how the main agent works with read-only children.
 - **Unified Execution Loop & Budget Control**: Main sessions and read-only delegation workers share one loop and a three-dimensional budget (requests, tokens, wall-clock time), backed by an EMA token calibrator, classified 429/5xx backoff retries, bounded truncation recovery, repeated-tool `stalled` detection, and a multi-model `ModelPool` quota ledger with automatic failover.
-- **Dual Model Protocols & Interactive / Headless Modes**: Native adapters for OpenAI Chat Completions compatible endpoints and Anthropic Messages with SSE streaming (`reasoning_content` and `reasoning_effort` supported). Ships both an interactive `chat` REPL (`/compact`, `/tree`, `/fork`, `/switch`, `/model`, `!command`) and headless `run` / `resume` modes, plus a minimal 4-tool `pi` profile.
-- **Policy Gate & Optional Docker Sandbox**: Case-insensitive workspace path and credential filtering, a `Policy` authorization gate that hooks cannot bypass, subprocess environment allowlisting, Git worktree isolation (`--isolate`), and an optional `--sandbox docker` ephemeral container backend (`--network none`, read-only rootfs, memory/CPU/PID caps).
-- **Reliable Editing & Multi-Format Patching**: SHA-256 optimistic locking on edits, Windows CRLF and UTF-8 BOM preservation, non-blocking Python AST syntax diagnostics on write/edit, parallel execution of read-only tool batches, and atomic multi-file `apply_patch` supporting unified diff and OpenAI patch formats with full pre-validation and rollback.
+- **Dual Model Protocols & Interactive / Headless Modes**: Native adapters for OpenAI Chat Completions compatible endpoints and Anthropic Messages with SSE streaming (`reasoning_content` and `reasoning_effort` supported) and wall-clock deadline enforcement (preventing keep-alive heartbeat hangs). Ships both an interactive `chat` REPL (`/compact`, `/tree`, `/fork`, `/switch`, `/model`, `!command`, and built-in plugin slash commands) and headless `run` / `resume` modes, plus a minimal 4-tool `pi` profile.
+- **Policy Gate & Optional Docker Sandbox**: Case-insensitive workspace path and credential filtering, a `Policy` authorization gate that hooks cannot bypass, subprocess environment allowlisting, Git worktree isolation (`--isolate`), and an optional `--sandbox docker` ephemeral container backend (`--network none`, read-only rootfs, memory/CPU/PID caps, filtered staged workspace copy excluding secrets/store/symlinks, fingerprint-checked atomic sync-back, and config persistence across `resume`/`fork`/`switch`).
+- **Code Navigation, Reliable Editing & Multi-Format Patching**: Built-in Python AST symbol navigation tools (`outline_file`, `read_symbol`, `find_references`, `check_syntax`), streaming SHA-256 optimistic locking on edits, Windows CRLF and UTF-8 BOM preservation, non-blocking Python AST syntax diagnostics on write/edit, parallel execution of read-only tool batches, and atomic multi-file `apply_patch` supporting unified diff and OpenAI patch formats with full pre-validation and rollback.
 - **Event Sourcing, Crash Recovery & Traceability**: Append-only SQLite (WAL) event store with content-addressed `blobs` deduplication and delta file checkpoints; `repair_pending` reconciles interrupted calls without replaying uncertain writes; every model call and tool invocation links `session_id`, `turn`, `call_id`, token usage, `cached_tokens`, and `duration_ms` for `trace --timeline` inspection.
 - **Context Engineering, Three-Tier Memory & Extensions**: Stable `system` prefix and 4-turn stepped compaction to preserve Prompt Cache hits, paged `artifact` offloading for large outputs, `AGENTS.md` project rules, on-demand `SKILL.md` loading, L1 pinned / L2 SQLite FTS5+TTL / L3 Markdown memory, and an `ExtensionAPI` lifecycle hook system.
 - **Independent Evaluation Suites**: Built-in 19-case business benchmark (`core` / `full` / `multi` / `large`, external acceptance scripts, same-model paired comparison with bootstrap 95% CIs) and a real open-source repository suite (`pluggy` / `packaging` / `click`, 12 Fix tasks with hidden F2P/P2P tests + 8 Review tasks scored with LLM-as-a-Judge).
@@ -21,7 +21,7 @@ An extensible, inspectable coding-agent runtime and independent evaluation harne
 
 ```mermaid
 flowchart LR
-    CLI["cli.py<br/>chat / run / resume / demo / sessions / trace"] --> Agent
+    CLI["cli.py<br/>gui / chat / run / resume / demo / sessions / trace"] --> Agent
     GUI["gui.py / web<br/>Session replay · Task queue · Agent collaboration"] --> Agent
     GUI --> Plugins["plugins.py / mcp.py<br/>Plugin settings · stdio tool grants"]
     Plugins --> Reg
@@ -40,8 +40,8 @@ flowchart LR
     Call --> Model["models.py / model_pool.py<br/>OpenAI · Anthropic · Quota Pool"]
     Prepare --> Ctx["context.py / memory.py<br/>AGENTS.md · Skills · L1/L2/L3 Memory"]
     Batch --> Reg["tools.Registry / extensions.py<br/>Schema Check → before Hooks → Policy → Execute → after Hooks"]
-    Reg --> WS["tools.Workspace<br/>Path Boundary · Secret Filter · SHA-256 · apply_patch"]
-    Reg --> Exec["LocalExecutor / sandbox.DockerExecutor<br/>Host Subprocess or Network-Isolated Container"]
+    Reg --> WS["tools.Workspace / patches.py<br/>Path Boundary · Secret Filter · Symbol Nav · SHA-256 · apply_patch"]
+    Reg --> Exec["LocalExecutor / sandbox.DockerExecutor<br/>Host Subprocess or Filtered-Copy Isolated Container"]
     Batch -- delegate --> Child["Read-Only Worker<br/>Isolated Context · Shared Budget · ≤6 Requests"]
     Agent --> Store[("store.Store · SQLite WAL<br/>sessions · blobs Dedup · Delta Snapshots · artifacts · Branch Tree")]
     Store -. resume / fork / repair_pending .-> Agent
@@ -50,8 +50,8 @@ flowchart LR
 | Module | Responsibility |
 | --- | --- |
 | `runtime.py` | Shared loop, request/token/time budgets, retries, truncation recovery, stall detection, parallel read batches, per-turn & latency telemetry |
-| `models.py` / `model_pool.py` | OpenAI Chat Completions and Anthropic Messages adapters, SSE streaming, sanitized error classification, quota ledger & failover |
-| `tools.py` / `sandbox.py` | Workspace path & credential guards, `Policy` gate, file/regex/Git/test/`bash`/`apply_patch` tools, local and Docker executors |
+| `models.py` / `model_pool.py` | OpenAI Chat Completions and Anthropic Messages adapters, SSE streaming with wall-clock deadlines, sanitized error classification, quota ledger & failover |
+| `tools.py` / `patches.py` / `workspace_files.py` / `sandbox.py` | Workspace path & shared secret guards, streaming SHA-256, `Policy` gate, file/regex/Python symbol navigation/Git/test/`bash`/`apply_patch` tools, local and filtered-copy Docker executors |
 | `context.py` / `tokens.py` | System prompt, `AGENTS.md` and `SKILL.md` loading, cache-friendly stepped compaction, token estimation & EMA calibration |
 | `store.py` | SQLite (WAL) append-only events, `blobs` deduplication, delta checkpoints, paged artifacts, `repair_pending`, branch tree (`fork`/`turns`) |
 | `extensions.py` / `memory.py` | `ExtensionAPI` plugin host & lifecycle hooks, L1 runtime pins / L2 SQLite FTS5+TTL / L3 Markdown memory |
@@ -77,7 +77,7 @@ python -m unittest discover -s tests -v
 python -B scripts/regress.py --tag local
 ```
 
-> In environments that block local loopback sockets, set `$env:CODEHARNESS_SKIP_LOOPBACK='1'` or pass `--skip-loopback` to skip the 5 local HTTP integration tests.
+> In environments that block local loopback sockets, set `$env:CODEHARNESS_SKIP_LOOPBACK='1'` or pass `--skip-loopback` to skip the 6 local HTTP transport integration tests in `test_transport_cli`.
 
 ### 2. Model Configuration
 
@@ -123,6 +123,7 @@ python -m codeharness chat --workspace D:/your/repo --env-file .env --confirm
 | `/tree` · `/fork [turn] [label]` · `/switch <ID>` | Inspect branch lineage and turns, fork from a turn, or switch branches (shared filesystem) |
 | `/model [name]` | Show or hot-switch model; supports `openai:<name>` and `anthropic:<name>` cross-protocol switches |
 | `/pin` · `/memory` · `/remember` | Manage L1 session pins, L2 cross-session short-term memory, and L3 categorized Markdown memory |
+| `/context` · `/review` · `/impact` · `/test` · `/plan` · `/mcp` | Inspect context composition and invoke built-in code review, Python impact analysis, test selection/run, planning, and authorized MCP tools |
 | `!<command>` | Run a local shell command directly in the workspace |
 
 ### 5. Sessions & Timeline Auditing (`sessions` / `trace`)
@@ -249,7 +250,7 @@ python -m codeharness.benchmark compare --baseline baseline/report.json --treatm
 
 ### 2. Real Open-Source Repository Suite (`codeharness.eval_oss`)
 
-12 real bug-fix tasks (evaluated against hidden `test_patch` for FAIL_TO_PASS and PASS_TO_PASS) and 8 real defect-introducing PR review tasks (evaluated with LLM-as-a-Judge against subsequent bug-fix ground truth) sourced from `pytest-dev/pluggy`, `pypa/packaging`, and `pallets/click`:
+12 real bug-fix tasks (applying only the agent's `src/**/*.py` source patch to a fresh clean worktree before overlaying the hidden `test_patch` for FAIL_TO_PASS and PASS_TO_PASS) and 8 real defect-introducing PR review tasks (read-only investigation plus per-candidate defect verification, evaluated with schema-checked LLM-as-a-Judge against subsequent bug-fix ground truth for Precision / Recall / End-to-End Recall / F1) sourced from `pytest-dev/pluggy`, `pypa/packaging`, and `pallets/click`:
 
 ```powershell
 # Offline golden-baseline gate check for all 12 Fix + 8 Review cases (0 tokens)
@@ -264,16 +265,16 @@ python -m codeharness.eval_oss run-review --env-file .env
 
 | Evaluation | Scope / Model | Results |
 | --- | --- | --- |
-| Unit & Contract Regression | Full offline suite (incl. 4-stage process crash recovery) | **163/165 passed** (2 skipped: symlink permission & opt-in scale test); CI green across Ubuntu / Windows × Python 3.11–3.13 (6 jobs) |
+| Unit & Contract Regression | Full offline suite (incl. crash recovery, sandbox, workbench & plugin workflows) | **223/225 passed** (2 skipped: symlink permission & opt-in scale test); CI green across Ubuntu / Windows × Python 3.11–3.13 (6 jobs) |
 | Built-In Reference Fixtures | `full` 12 + `multi` 3 + `large` 4 | **19/19 passed** (every baseline fails assertions, every reference fix passes, 0 model calls) |
 | Multi-Format Patch Replay Corpus | 27 real patch samples | **27/27 applied cleanly**, all 80 written Python files pass `ast.parse` syntax validation |
 | Built-In Business Benchmark | `glm-5.3` (`low`, 4096) / `deepseek-v4.1-flash` | `glm-5.3`: `core` 4/5, `multi` **3/3** (22 requests, 62,579 tokens, 0 model errors); `deepseek-v4.1-flash`: `core` **5/5**, `multi` **6/6** (2 repeats) |
 | Real OSS Fix Suite | `pluggy` / `packaging` / `click` (12 tasks, `deepseek-v4.1-flash`) | Resolved **10/12 (83.3%)**; FAIL_TO_PASS **67/73 (91.8%)**; PASS_TO_PASS **6,797/6,797 (100.0%, zero regressions)** |
-| Real OSS Review Suite | `pluggy` / `packaging` / `click` (8 tasks, `deepseek-v4.1-flash`) | 20 findings, TP 6 / FP 14; Precision **30.0%**, Recall **25.0%**, F1 **27.3%** (long-diff false positives and reasoning-tail truncation remain primary bottlenecks) |
+| Real OSS Review Suite | `pluggy` / `packaging` / `click` (8 tasks, `deepseek-v4.1-flash`, with candidate verification) | 4/8 scored cleanly: Precision **100.0% (3/3, 0 FP)**, scored Recall **75.0% (3/4)**, F1 **85.7%**; 4/8 truncated during reasoning wrap-up, End-to-End Recall **37.5% (3/8)** |
 
 ## Security Model & Boundaries
 
-- **Application Gate vs. Container Sandbox**: File and Git tools enforce workspace path boundaries, case-insensitive protected file filtering (`.env*`, `.git`, `.ssh`, private keys, etc.), and a `Policy` gate that hooks cannot bypass; test and shell subprocesses use an environment allowlist. Under `--sandbox local`, commands still execute on the host (path checks and Git worktrees are not an OS sandbox). For untrusted code or strict OS isolation, pass `--sandbox docker` (`--network none`, read-only rootfs, memory/CPU/PID limits, and `docker rm -f` cleanup on timeout).
+- **Application Gate vs. Container Sandbox**: File and Git tools enforce workspace path boundaries, case-insensitive protected file filtering (`.env*`, `.git`, `.ssh`, private keys, etc.), and a `Policy` gate that hooks cannot bypass; test and shell subprocesses use an environment allowlist. Under `--sandbox local`, commands still execute on the host (path checks and Git worktrees are not an OS sandbox). For untrusted code or strict OS isolation, pass `--sandbox docker` (filtered staged workspace copy excluding secrets, `--env-file`, SQLite stores, and symlinks; fingerprint-checked atomic sync-back; `--network none`, read-only rootfs, memory/CPU/PID limits, `docker rm -f` cleanup on timeout, and automatic config persistence across `resume`/`fork`/`switch`).
 - **Verification & Budget Semantics**: `verified` only means the last workspace test run passed and files remain unchanged; it does not replace independent acceptance. Token budgets are estimated pre-request with EMA calibration and corrected from provider `usage` afterwards; they are not provider billing hard caps. Failed attempts reserve output budget only when output may have been generated (5xx, timeout, length truncation), while 429/auth denials count toward shared request limits without burning output budget.
 - **Extensions & Trace Privacy**: Python extensions run with trusted host privileges and are never loaded into read-only delegation workers. SQLite traces store full model inputs and tool outputs—never publish databases containing private code or credentials.
 

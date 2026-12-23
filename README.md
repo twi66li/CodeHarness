@@ -10,9 +10,9 @@
 
 - **本地工作台**支持会话回放、代码审查、Python 影响分析、测试与计划管理。通过插件中心授权本地 MCP 工具，在任务中心安排执行顺序并查看主任务与只读子任务的协作记录。
 - **统一执行循环与预算治理**：主任务与只读探索子任务共享执行循环和请求 / Token / 时间三维预算；内置 EMA 动态 Token 校准器、429/5xx 分类错误与退避重试、输出截断恢复、连续重复操作 `stalled` 熔断，以及 `ModelPool` 多模型额度台账与耗尽自动切换。
-- **双协议与流式交互**：原生适配 OpenAI Chat Completions 兼容接口与 Anthropic Messages 协议，支持 SSE 流式输出（含 `reasoning_content` 与 `reasoning_effort`）；同时提供本地交互式 `chat` 模式（支持 `/compact`、`/tree`、`/fork`、`/switch`、`/model`、`!命令`）与无头批处理 `run` / `resume` 模式，并支持精简 4 工具 `pi` 模式。
-- **工具门控与可选 Docker 沙箱**：工作区路径边界校验与敏感凭据文件过滤、Hooks 不可绕过的 `Policy` 权限门控、测试子进程环境变量白名单、Git Worktree 隔离（`--isolate`），以及可选 `--sandbox docker` 断网限资源临时容器执行环境。
-- **稳健的代码编辑与多格式补丁**：编辑校验 SHA-256 乐观锁并兼容 Windows CRLF / UTF-8 BOM；写入或编辑 `.py` 文件附带非阻塞 AST 语法诊断；同批只读工具并发执行、写操作串行；`apply_patch` 兼容统一 diff 与 OpenAI 补丁格式，全校验后写入并在失败时回滚。
+- **双协议与流式交互**：原生适配 OpenAI Chat Completions 兼容接口与 Anthropic Messages 协议，支持 SSE 流式输出（含 `reasoning_content` 与 `reasoning_effort`）及墙钟超时强制中断（防心跳挂死）；同时提供本地交互式 `chat` 模式（支持 `/compact`、`/tree`、`/fork`、`/switch`、`/model`、`!命令` 及内置插件斜杠命令）与无头批处理 `run` / `resume` 模式，并支持精简 4 工具 `pi` 模式。
+- **工具门控与可选 Docker 沙箱**：工作区路径边界校验与敏感凭据文件过滤、Hooks 不可绕过的 `Policy` 权限门控、测试子进程环境变量白名单、Git Worktree 隔离（`--isolate`），以及可选 `--sandbox docker` 断网限资源临时容器执行环境（过滤敏感文件、会话库与符号链接的隔离副本挂载、指纹校验原子回写，并在恢复/分叉时自动沿用配置）。
+- **代码导航、稳健编辑与多格式补丁**：内置 Python AST 符号导航工具（`outline_file`、`read_symbol`、`find_references`、`check_syntax`）；编辑校验流式 SHA-256 乐观锁并兼容 Windows CRLF / UTF-8 BOM；写入或编辑 `.py` 文件附带非阻塞 AST 语法诊断；同批只读工具并发执行、写操作串行；`apply_patch` 兼容统一 diff 与 OpenAI 补丁格式，全校验后写入并在失败时回滚。
 - **事件溯源、崩溃恢复与全链路观测**：SQLite（WAL）追加事件日志配合内容寻址去重与差量文件检查点；中断恢复（`repair_pending`）绝不自动重放结果未知的写操作；全链路按 `session_id`、`turn`、`call_id` 关联 Token 用量、缓存命中（`cached_tokens`）与精确单次耗时（`duration_ms`），支持 `trace --timeline` 审计回放。
 - **上下文工程、三层记忆与扩展系统**：保持 `system` 前缀稳定、按 4 回合步长推进历史压缩保护 Prompt Cache，超长工具输出自动归档至 `artifact` 分页读取；支持 `AGENTS.md` 规则、`SKILL.md` 按需加载、L1 置顶 / L2 SQLite FTS5+TTL / L3 Markdown 三层记忆，以及 `ExtensionAPI` 插件与生命周期钩子。
 - **独立评测体系**：内置工作区外独立验收业务基准（`core` / `full` / `multi` / `large`，支持同模型配对与 bootstrap 95% 置信区间统计）及真实开源仓库（`pluggy` / `packaging` / `click`）12 Fix + 8 Review 评测套件。
@@ -21,7 +21,7 @@
 
 ```mermaid
 flowchart LR
-    CLI["cli.py<br/>chat / run / resume / demo / sessions / trace"] --> Agent
+    CLI["cli.py<br/>gui / chat / run / resume / demo / sessions / trace"] --> Agent
     GUI["gui.py / web<br/>会话回放 · 任务队列 · Agent 协作"] --> Agent
     GUI --> Plugins["plugins.py / mcp.py<br/>插件开关 · stdio 工具授权"]
     Plugins --> Reg
@@ -40,8 +40,8 @@ flowchart LR
     Call --> Model["models.py / model_pool.py<br/>OpenAI · Anthropic · 额度池"]
     Prepare --> Ctx["context.py / memory.py<br/>AGENTS.md · Skills · L1/L2/L3 记忆"]
     Batch --> Reg["tools.Registry / extensions.py<br/>schema 校验 → before 钩子 → Policy → 执行 → after 钩子"]
-    Reg --> WS["tools.Workspace<br/>路径边界 · 凭据过滤 · SHA-256 · apply_patch"]
-    Reg --> Exec["LocalExecutor / sandbox.DockerExecutor<br/>本机进程 或 断网限资源容器"]
+    Reg --> WS["tools.Workspace / patches.py<br/>路径边界 · 凭据过滤 · 符号导航 · SHA-256 · apply_patch"]
+    Reg --> Exec["LocalExecutor / sandbox.DockerExecutor<br/>本机进程 或 过滤副本断网限资源容器"]
     Batch -- delegate --> Child["只读子任务<br/>独立上下文 · 共享预算 · ≤6 请求"]
     Agent --> Store[("store.Store · SQLite WAL<br/>sessions · blobs 去重 · 差量快照 · artifacts · 分支树")]
     Store -. resume / fork / repair_pending .-> Agent
@@ -50,8 +50,8 @@ flowchart LR
 | 模块 | 职责 |
 | --- | --- |
 | `runtime.py` | 统一执行循环、三维预算与重试、截断恢复、死循环检测（`stalled`）、只读工具并发、轮次与耗时埋点 |
-| `models.py` / `model_pool.py` | OpenAI Chat Completions 与 Anthropic Messages 协议适配、SSE 流式、错误分类脱敏、模型额度台账与自动切换 |
-| `tools.py` / `sandbox.py` | 路径边界与凭据保护、`Policy` 权限门控、文件/正则搜索/Git/测试/`bash`/`apply_patch` 工具、本机与 Docker 沙箱执行器 |
+| `models.py` / `model_pool.py` | OpenAI Chat Completions 与 Anthropic Messages 协议适配、SSE 流式与墙钟超时强断、错误分类脱敏、模型额度台账与自动切换 |
+| `tools.py` / `patches.py` / `workspace_files.py` / `sandbox.py` | 路径边界与共享凭据过滤、流式 SHA-256、`Policy` 权限门控、文件/正则搜索/Python 符号导航/Git/测试/`bash`/`apply_patch`、本机与 Docker 副本沙箱执行器 |
 | `context.py` / `tokens.py` | 系统提示、`AGENTS.md` 与 `SKILL.md` 按需加载、稳定前缀历史压缩、Token 估算与 EMA 校准 |
 | `store.py` | SQLite（WAL）追加事件、`blobs` 内容寻址去重、差量检查点、产物分页、`repair_pending` 恢复与会话分支树 |
 | `extensions.py` / `memory.py` | `ExtensionAPI` 生命周期钩子与插件加载、L1 置顶 / L2 SQLite FTS5+TTL / L3 Markdown 三层会话记忆 |
@@ -77,7 +77,7 @@ python -m unittest discover -s tests -v
 python -B scripts/regress.py --tag local
 ```
 
-> 若在禁止本地回环连接的环境中运行测试，可设置 `$env:CODEHARNESS_SKIP_LOOPBACK='1'` 或传入 `--skip-loopback` 跳过 5 项本地 HTTP 集成测试。
+> 若在禁止本地回环连接的环境中运行测试，可设置 `$env:CODEHARNESS_SKIP_LOOPBACK='1'` 或传入 `--skip-loopback` 跳过 `test_transport_cli` 中的 6 项本地 HTTP 传输集成测试。
 
 ### 2. 配置模型接口
 
@@ -123,6 +123,7 @@ python -m codeharness chat --workspace D:/your/repo --env-file .env --confirm
 | `/tree` · `/fork [回合] [备注]` · `/switch <ID>` | 查看分支树与回合列表、从指定回合分叉新分支、切换分支（共享工作目录） |
 | `/model [名称]` | 查看当前模型或热切换模型；支持 `openai:<name>` / `anthropic:<name>` 跨协议切换 |
 | `/pin` · `/memory` · `/remember` | 管理 L1 会话置顶约束、L2 跨会话短期记忆与 L3 分类 Markdown 长期记忆 |
+| `/context` · `/review` · `/impact` · `/test` · `/plan` · `/mcp` | 查看上下文构成，调用内置的代码审查、Python 影响分析、选测执行、会话计划与已授权 MCP 工具 |
 | `!<命令>` | 在当前工作区直接执行本地 Shell 命令 |
 
 ### 5. 会话查询与全链路审计（`sessions` / `trace`）
@@ -249,7 +250,7 @@ python -m codeharness.benchmark compare --baseline baseline/report.json --treatm
 
 ### 2. 真实开源仓库评测（`codeharness.eval_oss`）
 
-基于 `pytest-dev/pluggy`、`pypa/packaging`、`pallets/click` 构建 12 道真实 Bug Fix（分离隐藏 `test_patch` 校验 FAIL_TO_PASS 与 PASS_TO_PASS）与 8 道真实缺陷 PR Review（以事后真实修复为 Ground Truth，使用 LLM-as-a-Judge 评测 Precision / Recall / F1）：
+基于 `pytest-dev/pluggy`、`pypa/packaging`、`pallets/click` 构建 12 道真实 Bug Fix（仅提取 Agent 的 `src/**/*.py` 源码补丁到干净独立 worktree 再叠加隐藏 `test_patch` 校验 FAIL_TO_PASS 与 PASS_TO_PASS）与 8 道真实缺陷 PR Review（只读调查 + 候选缺陷逐项复核，以事后真实修复为 Ground Truth，使用 LLM-as-a-Judge 严格校验结构并评测 Precision / Recall / 端到端 Recall / F1）：
 
 ```powershell
 # 离线黄金基线门禁校验（校验全部 12 Fix + 8 Review 夹具合法性，0 Token）
@@ -264,16 +265,16 @@ python -m codeharness.eval_oss run-review --env-file .env
 
 | 评测维度 | 范围 / 模型 | 实测结果 |
 | --- | --- | --- |
-| 单元测试与契约回归 | 离线全量（含 4 阶段进程崩溃恢复） | **163/165 通过**（2 跳过：符号链接权限与默认关闭的规模测试）；CI 覆盖 Ubuntu / Windows × Python 3.11～3.13（6 矩阵全绿） |
+| 单元测试与契约回归 | 离线全量（含崩溃恢复、沙箱、工作台与插件流程） | **223/225 通过**（2 跳过：符号链接权限与默认关闭的规模测试）；CI 覆盖 Ubuntu / Windows × Python 3.11～3.13（6 矩阵全绿） |
 | 内置参考夹具独立验收 | `full` 12 + `multi` 3 + `large` 4 | **19/19 通过**（初始断言必败、参考实现全过，0 次模型调用） |
 | 真实多格式补丁回放语料 | 27 条真实补丁样本 | **27/27 应用通过**，80 次写入 Python 文件 `ast.parse` 语法检查全通过 |
 | 内置业务基准（`core` / `multi`） | `glm-5.3`（`low`, 4096） / `deepseek-v4.1-flash` | `glm-5.3`：`core` 4/5、`multi` **3/3**（22 请求、62,579 Token、0 模型错误）；`deepseek-v4.1-flash`：`core` **5/5**、`multi` **6/6**（2 轮重复） |
 | 真实开源仓库 Fix | `pluggy` / `packaging` / `click`（12 题，`deepseek-v4.1-flash`） | 解决 **10/12（83.3%）**；FAIL_TO_PASS **67/73（91.8%）**；PASS_TO_PASS **6,797/6,797（100.0%，零回归）** |
-| 真实开源仓库 Review | `pluggy` / `packaging` / `click`（8 题，`deepseek-v4.1-flash`） | 输出 20 条发现，TP 6 / FP 14；Precision **30.0%**、Recall **25.0%**、F1 **27.3%**（长 diff 误报与思考收尾截断为主要瓶颈） |
+| 真实开源仓库 Review | `pluggy` / `packaging` / `click`（8 题，`deepseek-v4.1-flash`，含候选复核） | 完成复核 4/8 题：Precision **100.0%（3/3，0 误报）**、已打分 Recall **75.0%（3/4）**、F1 **85.7%**；另 4 题因思考输出截断未完成，端到端 Recall **37.5%（3/8）** |
 
 ## 安全模型与使用边界
 
-- **应用层门控 vs 容器沙箱**：内置文件工具与 Git 查询强制执行路径越界、大小写不敏感受保护文件名（`.env*`、`.git`、`.ssh`、私钥等）与 `Policy` 鉴权（Hooks 无法绕过）；测试与命令子进程默认使用环境变量白名单。但在 `--sandbox local` 模式下，命令仍在宿主机进程执行，路径检查与 Git Worktree 不构成 OS 沙箱；面向不可信代码或需要硬隔离时，应启用 `--sandbox docker`（断网 `--network none`、只读根文件系统、限制内存 / CPU / PID，超时通过 `docker rm -f` 回收进程树）。
+- **应用层门控 vs 容器沙箱**：内置文件工具与 Git 查询强制执行路径越界、大小写不敏感受保护文件名（`.env*`、`.git`、`.ssh`、私钥等）与 `Policy` 鉴权（Hooks 无法绕过）；测试与命令子进程默认使用环境变量白名单。但在 `--sandbox local` 模式下，命令仍在宿主机进程执行，路径检查与 Git Worktree 不构成 OS 沙箱；面向不可信代码或需要硬隔离时，应启用 `--sandbox docker`（过滤敏感文件、`--env-file`、SQLite 会话库与符号链接后的隔离副本挂载、结束后校验指纹原子回写、断网 `--network none`、只读根文件系统、限制内存 / CPU / PID，超时通过 `docker rm -f` 回收进程树，并在恢复与分叉时沿用配置）。
 - **验证与预算口径**：`verified` 仅代表工作区最后一次测试通过且文件内容未再变更，不能替代独立功能验收。Token 预算在请求前经 EMA 估算、响应后按 `usage` 校正，不是供应商侧硬计费限额；失败尝试仅在可能已产生输出（5xx / 超时 / 截断）时保守预留输出预算，429 限流或鉴权拒绝不虚扣输出预算但仍计入共享请求上限。
 - **扩展与数据隐私**：Python 扩展以可信本地代码权限运行，只读探索子任务不会加载自定义扩展。SQLite 会话库保存完整模型输入与工具输出，请勿公开包含私有代码或凭据的本地数据库。
 
