@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
@@ -38,6 +39,11 @@ def fixture_repo(directory: Path, replacement: str):
 
 
 class EvalOssTests(unittest.TestCase):
+    def test_default_manifest_is_in_package_data(self):
+        project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        config = tomllib.loads(project.read_text(encoding="utf-8"))
+        self.assertIn("eval_oss_tasks.json", config["tool"]["setuptools"]["package-data"]["codeharness"])
+
     def test_manifest_has_12_fix_and_8_review_unique_tasks(self):
         manifest = load_manifest()
         fix_ids = [t["id"] for t in manifest["fix_tasks"]]

@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from codeharness.demo import DemoModel
 from codeharness.gui import replay
@@ -92,6 +92,29 @@ class WorkflowTests(unittest.TestCase):
         result = self.agent.run("/test run tests")
         self.assertEqual(result.verification, "stale")
         self.assertEqual(result.status, "error")
+
+    def test_custom_store_does_not_invalidate_selected_tests(self):
+        (self.root / "cart.py").write_text("def total(): return 1\n", encoding="utf-8")
+        (self.root / "project.db").write_bytes(b"data")
+        store = Store(self.root / "trace.db")
+        self.addCleanup(store.close)
+        agent = Agent(None, self.root, store, Policy(allow_exec=True))
+        self.addCleanup(agent.close)
+        result = agent.run("/test run tests/test_cart.py")
+        self.assertEqual((result.status, result.verification), ("completed", "passed"), result.answer)
+        self.assertEqual(result.changed_files, [])
+        self.assertEqual(set(store.files_at(result.session_id)), {"cart.py", "tests/test_cart.py", "project.db"})
+
+    def test_interrupted_second_test_invalidates_previous_pass_on_resume(self):
+        sid = self.agent.run("/plan list 修复 | 测试").session_id
+        (self.root / "cart.py").write_text("def total(): return 1\n", encoding="utf-8")
+        outcomes = [Mock(exit_code=0, output="Ran 1 test\nOK"), KeyboardInterrupt()]
+        with patch("codeharness.tools.LocalExecutor.run_argv", side_effect=outcomes):
+            stopped = self.agent.run("/test run tests/test_cart.py\ntests", session_id=sid)
+        self.assertEqual((stopped.status, stopped.verification), ("cancelled", "stale"))
+        resumed = self.agent.run("/plan", session_id=sid)
+        self.assertEqual((resumed.status, resumed.verification), ("unverified", "stale"))
+        self.assertEqual(self.agent.run("/test run tests", session_id=sid).status, "verified")
 
     def test_manual_plan_history_resume_and_fork(self):
         result = self.agent.run("/plan 购物车\n定位计算\n修复\n测试")

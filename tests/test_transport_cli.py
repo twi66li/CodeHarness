@@ -187,8 +187,31 @@ class TransportTests(unittest.TestCase):
             with self.assertRaisesRegex(ModelError, "缺少有效"):
                 ChatModel("model", base, "fake").complete([], [], 100)
 
+    def test_content_filter_discards_streamed_tool_call_and_keeps_usage(self):
+        delta = DemoModel.call("write_file", {"path": "x.py", "content": "pass"}).message
+        chunks = [{"choices": [{"delta": delta, "finish_reason": "content_filter"}]},
+                  {"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 3}}]
+        stream = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+        with patch("codeharness.models.urlopen", return_value=BytesIO(stream.encode())):
+            with self.assertRaises(ModelError) as caught:
+                ChatModel("test", "https://fixture.invalid/v1", "fake").complete([], [], 100, on_delta=lambda *_: None)
+        self.assertFalse(caught.exception.retryable)
+        self.assertEqual(caught.exception.usage, (20, 3))
+
 
 class CliTests(unittest.TestCase):
+    def test_content_filter_fails_cli_without_retry(self):
+        response = completion({"role": "assistant", "content": None}, "content_filter")
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(StringIO()) as output, \
+                patch("codeharness.models.urlopen", return_value=BytesIO(json.dumps(response).encode())) as request:
+            code = main(["run", "检查仓库", "--workspace", temp, "--model", "mock-model",
+                         "--base-url", "https://fixture.invalid/v1", "--json"])
+        result = json.loads(output.getvalue())
+        self.assertEqual((code, result["status"], request.call_count), (2, "error", 1))
+        self.assertIn("过滤", result["answer"])
+        usage = result["usage"]
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["estimated"]), (123, 45, False))
+
     def test_trace_timeline_keeps_event_order_and_compact_evidence(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

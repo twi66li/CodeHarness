@@ -138,7 +138,8 @@ class Store:
             previous, depth = self._decode_checkpoint(sid, row["id"], json.loads(row["data"]))
         if depth == 19:
             return {"files": files}, 0
-        return {"base": row["id"], "changed": {name: value for name, value in files.items() if previous.get(name) != value},
+        return {"base": row["id"], "changed": {name: value for name, value in files.items()
+                                              if name not in previous or previous[name] != value},
                 "removed": sorted(previous.keys() - files.keys())}, depth + 1
 
     def files_at(self, sid: str) -> dict | None:
@@ -172,6 +173,17 @@ class Store:
         row = self.db.execute("SELECT data FROM events WHERE session_id=? AND kind=? ORDER BY id DESC LIMIT 1",
                               (sid, kind)).fetchone()
         return json.loads(row["data"]) if row else None
+
+    def latest_verification(self, sid: str) -> dict | None:
+        # 测试已启动却没有写回结果时，不能沿用更早的通过记录。
+        row = self.db.execute("""SELECT kind,data FROM events WHERE session_id=? AND
+            (kind='verification' OR (kind='tool_started' AND json_extract(data,'$.name')='run_tests'))
+            ORDER BY id DESC LIMIT 1""", (sid,)).fetchone()
+        if row is None:
+            return None
+        if row["kind"] == "tool_started":
+            return {"passed": False, "stale": True}
+        return json.loads(row["data"])
 
     def events(self, sid: str, *, after: int = 0, expand: bool = True, kinds: tuple[str, ...] = (),
                latest: bool = False) -> list[dict]:

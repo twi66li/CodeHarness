@@ -71,6 +71,7 @@ class LoopState:
     legacy_skills: dict[str, str] = field(default_factory=dict)
     event_cursor: int = 0
     writes: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
+    tracked: dict[str, str | None] = field(default_factory=dict)
     status: str = "budget_exhausted"
     answer: str = "已达到任务预算。可增加预算后恢复会话。"
 
@@ -95,6 +96,9 @@ class Agent:
         self.model = model
         self.workspace = Workspace(workspace)
         self.store = store
+        database = store.path.resolve()
+        self.workspace.snapshot_exclusions = {database.with_name(database.name + suffix)
+                                              for suffix in ("", "-wal", "-shm", "-journal")}
         self.policy = policy or Policy()
         self.limits = limits or Limits()
         self.plugin_center = plugin_center
@@ -264,8 +268,9 @@ class Agent:
             self._model_access_error = None
         deadline = deadline or time.monotonic() + self.limits.max_seconds
         context = Context(self.workspace.root, self.limits.context_chars)
-        sid, readonly, baseline = self._open_session(task, session_id, parent_id, readonly, context)
-        state = LoopState(sid, readonly, deadline)
+        tracked = {}
+        sid, readonly, baseline = self._open_session(task, session_id, parent_id, readonly, context, tracked)
+        state = LoopState(sid, readonly, deadline, tracked=tracked)
         if session_id:
             self._publish_skills(sid)
             self._restore_detectors(state)
@@ -324,8 +329,11 @@ class Agent:
         return result
 
     def _open_session(self, task: str, session_id: str | None, parent_id: str | None,
-                      readonly: bool, context: Context) -> tuple[str, bool, dict]:
-        snapshot = self.workspace.snapshot(use_cache=False)
+                      readonly: bool, context: Context, tracked: dict) -> tuple[str, bool, dict]:
+        if session_id:
+            for event in self.store.events(session_id, expand=False, kinds=("tool_finished",)):
+                tracked.update(event["data"].get("first_writes", {}))
+        snapshot = self.workspace.snapshot(use_cache=False, tracked=tracked)
         baseline = snapshot
         saved_sandbox = None
         if session_id:
@@ -620,9 +628,9 @@ class Agent:
             "error": str(exc), "retryable": exc.retryable, "access_denied": exc.access_denied,
             "quota_exhausted": exc.quota_exhausted, "duration_ms": duration_ms})
         # Reserve output only when a provider may have generated tokens.
-        input_use, output_use = (estimated_input, output_tokens) if exc.consume_output_budget else (0, 0)
+        input_use, output_use = exc.usage or ((estimated_input, output_tokens) if exc.consume_output_budget else (0, 0))
         self.store.append(sid, "usage", {"turn": state.turn, "attempt": attempt, "input_tokens": input_use,
-            "output_tokens": output_use, "estimated": True, "failed_attempt": True})
+            "output_tokens": output_use, "estimated": exc.usage is None, "failed_attempt": True})
         if self._timed_out(state):
             return False
         if exc.access_denied or not exc.retryable or state.failed_attempts >= self.limits.model_attempts:
@@ -702,7 +710,7 @@ class Agent:
                     return True
                 self._start_call(state, registry, call)
                 if call["function"]["name"] == "run_tests":
-                    test_inputs = self.workspace.snapshot(use_cache=False)
+                    test_inputs = self.workspace.snapshot(use_cache=False, tracked=state.tracked)
                 args, outcome, duration_ms = self._invoke_call(registry, call)
             signature, result = self._record_call(state, registry, call, args, outcome, duration_ms, test_inputs)
             loaded_skill |= call["function"]["name"] == "load_skill" and result["ok"]
@@ -768,6 +776,7 @@ class Agent:
         name, cid = call["function"]["name"], call["id"]
         tool = registry.tools.get(name)
         run_tests_snapshot = None
+        first_writes = {}
         result = outcome
         if outcome["ok"]:
             try:
@@ -777,8 +786,11 @@ class Agent:
                         path = self.workspace.path(row["path"]).relative_to(self.workspace.root).as_posix()
                         before = state.writes[path][0] if path in state.writes else row.get("before_sha256")
                         state.writes[path] = (before, row.get("after_sha256", row.get("sha256")))
+                        if path not in state.tracked:
+                            first_writes[path] = before
+                    state.tracked.update(first_writes)
                 if name == "run_tests":
-                    run_tests_snapshot = self.workspace.snapshot(use_cache=False)
+                    run_tests_snapshot = self.workspace.snapshot(use_cache=False, tracked=state.tracked)
                     if test_inputs != run_tests_snapshot:
                         output["stale"] = True
                         output["passed"] = False
@@ -800,15 +812,17 @@ class Agent:
             except Exception as exc:
                 result = self._tool_failure(exc)
         if name == "run_tests" and tool and not result["ok"]:
-            run_tests_snapshot = self.workspace.snapshot(use_cache=False)
+            run_tests_snapshot = self.workspace.snapshot(use_cache=False, tracked=state.tracked)
             self.store.append(sid, "verification", {"passed": False, "files": run_tests_snapshot, "artifact_id": None})
         signature = self._tool_signature(name, args, json.loads(full) if result["ok"] else result)
         self.store.append(sid, "tool_finished", {"turn": state.turn, "call_id": cid, "name": name,
+            **({"first_writes": first_writes} if first_writes else {}),
             "result": result, "signature": signature, "duration_ms": duration_ms})
         self.store.append(sid, "message", {"role": "tool", "tool_call_id": cid,
             "content": json.dumps(result, ensure_ascii=False)})
         if tool and tool.effect in {"write", "execute"}:
-            files = run_tests_snapshot if run_tests_snapshot is not None else self.workspace.snapshot(use_cache=(tool.effect == "write"))
+            files = run_tests_snapshot if run_tests_snapshot is not None else self.workspace.snapshot(
+                use_cache=(tool.effect == "write"), tracked=state.tracked)
             self._save_snapshot(sid, "checkpoint", files)
         return signature, result
 
@@ -842,12 +856,14 @@ class Agent:
     def _finalize(self, state: LoopState, baseline: dict) -> Result:
         sid = state.sid
         status, answer = state.status, state.answer
-        current = self.workspace.snapshot(use_cache=False)
+        current = self.workspace.snapshot(use_cache=False, tracked=state.tracked)
+        # 忽略文件在初始快照中不可见，首次写入前的摘要才是其比较基准。
+        baseline = {**state.tracked, **baseline}
         changes = sorted(p for p in baseline.keys() | current.keys() if baseline.get(p) != current.get(p))
         # 会话累计差异用于验证。自动记忆仅采信本轮文件工具写入且仍与磁盘一致的结果。
         state.writes = {path: (before, after) for path, (before, after) in state.writes.items()
                         if before != after and current.get(path) == after}
-        check = self.store.latest_data(sid, "verification")
+        check = self.store.latest_verification(sid)
         verification = "not_run"
         if check:
             verification = "passed" if check["passed"] else "failed"

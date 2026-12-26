@@ -39,6 +39,7 @@ class Workspace:
         if not self.root.is_dir():
             raise ValueError(f"工作区不存在：{self.root}")
         self._digest_cache: dict[str, tuple[int, int, str]] = {}
+        self.snapshot_exclusions: set[Path] = set()
 
     def path(self, name: str) -> Path:
         candidate = self.root / name
@@ -100,9 +101,11 @@ class Workspace:
         self._digest_cache[rel] = (st.st_mtime_ns, st.st_size, sha)
         return sha
 
-    def snapshot(self, use_cache: bool = True) -> dict:
+    def snapshot(self, use_cache: bool = True, *, tracked: dict | None = None) -> dict:
         result = {}
         for p in self.files():
+            if p in self.snapshot_exclusions:
+                continue
             st = p.stat()
             rel = str(p.relative_to(self.root)).replace("\\", "/")
             cached = self._digest_cache.get(rel) if use_cache else None
@@ -112,6 +115,21 @@ class Workspace:
                 sha = file_digest(p)
                 self._digest_cache[rel] = (st.st_mtime_ns, st.st_size, sha)
             result[rel] = sha
+        # 只补查本会话明确写过的路径，目录遍历和搜索仍遵循 .gitignore。
+        for rel, before in (tracked or {}).items():
+            if rel in result:
+                continue
+            try:
+                target = self.path(rel)
+            except ToolError:
+                continue
+            if target in self.snapshot_exclusions:
+                continue
+            if target.is_file():
+                result[rel] = file_digest(target)
+            elif before is not None:
+                # 已删除与测试时尚未追踪此文件是两种状态。
+                result[rel] = None
         for stale in list(self._digest_cache):
             if stale not in result:
                 del self._digest_cache[stale]

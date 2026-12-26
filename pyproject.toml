@@ -16,4 +16,4 @@ codeharness = "codeharness.cli:main"
 include = ["codeharness*"]
 
 [tool.setuptools.package-data]
-codeharness = ["web/*.html", "web/*.css", "web/*.js"]
+codeharness = ["web/*.html", "web/*.css", "web/*.js", "eval_oss_tasks.json"]

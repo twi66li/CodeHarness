@@ -311,6 +311,50 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(result.status, "unverified")
         self.assertEqual(result.verification, "not_run")
 
+    def test_ignored_write_invalidates_verification_and_survives_resume(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        (self.root / ".gitignore").write_text("*.json\n", encoding="utf-8")
+        (self.root / "other.json").write_text("{}", encoding="utf-8")
+        test = "import unittest\nclass T(unittest.TestCase):\n def test_ok(self): pass\n"
+        model = ScriptModel(DemoModel.call("write_file", {"path": "test_ok.py", "content": test}),
+                            DemoModel.call("run_tests", {"path": "test_ok.py"}),
+                            DemoModel.call("write_file", {"path": "local.json", "content": "{}"}),
+                            DemoModel.text("完成"))
+        result = self.agent(model).run("测试后写入本地配置")
+        self.assertEqual((result.status, result.verification), ("unverified", "stale"))
+        self.assertEqual(result.changed_files, ["local.json", "test_ok.py"])
+        sid = result.session_id
+        checked = self.agent(None).run("/test run test_ok.py", session_id=sid)
+        self.assertEqual((checked.status, checked.verification), ("verified", "passed"))
+        (self.root / "local.json").write_text('{"rate":2}', encoding="utf-8")
+        resumed = self.agent(ScriptModel(DemoModel.text("完成"))).run("继续", session_id=sid)
+        self.assertEqual((resumed.status, resumed.verification), ("unverified", "stale"))
+
+    def test_ignored_edit_and_patch_retain_original_content_for_comparison(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        (self.root / ".gitignore").write_text("local.json\n", encoding="utf-8")
+        (self.root / "local.json").write_bytes(b"{}\n")
+        edit = DemoModel.call("edit_file", {"path": "local.json", "old_text": "{}", "new_text": "[]",
+                                            "expected_sha256": digest(b"{}\n")})
+        result = self.agent(ScriptModel(edit, DemoModel.text("完成"))).run("修改本地配置")
+        self.assertEqual(result.changed_files, ["local.json"])
+        revert = DemoModel.call("apply_patch", {"patch": "--- a/local.json\n+++ b/local.json\n@@\n-[]\n+{}\n"})
+        restored = self.agent(ScriptModel(revert, DemoModel.text("完成"))).run("还原", session_id=result.session_id)
+        self.assertEqual(restored.changed_files, [])
+
+    def test_deleting_ignored_file_after_test_requires_reverification(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        (self.root / ".gitignore").write_text("local.json\n", encoding="utf-8")
+        (self.root / "local.json").write_bytes(b"{}\n")
+        (self.root / "test_ok.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n def test_ok(self): pass\n", encoding="utf-8")
+        remove = DemoModel.call("apply_patch", {"patch": "*** Begin Patch\n*** Delete File: local.json\n*** End Patch"})
+        model = ScriptModel(DemoModel.call("run_tests", {"path": "test_ok.py"}), remove, DemoModel.text("完成"))
+        result = self.agent(model).run("测试后删除本地配置")
+        self.assertEqual(result.changed_files, ["local.json"])
+        self.assertEqual((result.status, result.verification), ("unverified", "stale"))
+        self.assertEqual(self.agent(None).run("/test run test_ok.py", session_id=result.session_id).status, "verified")
+
     def test_truncation_discards_reply_and_retries_with_more_output_budget(self):
         def truncate(messages, tools):
             raise ModelError("truncated reply", truncated=True, usage=(120, 40))

@@ -50,7 +50,7 @@ def test_command(args, ctx):
         return "completed", f"已选择 {len(targets)} 个目标，尚未执行。{report.get('note', '')}\n{command}", report
     if "run_tests" not in ctx["registry"].tools:
         raise ToolError("当前工具配置未启用 run_tests。")
-    initial = workspace.snapshot(use_cache=False)
+    initial = workspace.snapshot(use_cache=False, tracked=ctx["state"].tracked)
     rows = []
     for target in targets:
         if ctx["stopped"]():

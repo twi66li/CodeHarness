@@ -129,7 +129,7 @@ class ChatModel:
 
     def _parse_reply(self, message: dict, finish_reason: str | None, usage: dict,
                      messages: list[dict], tools: list[dict]) -> Reply:
-        if finish_reason == "length":
+        if finish_reason in ("length", "content_filter"):
             counts = None
             try:
                 input_use, output_use = int(usage["prompt_tokens"]), int(usage["completion_tokens"])
@@ -137,6 +137,8 @@ class ChatModel:
                     counts = (input_use, output_use)
             except (KeyError, TypeError, ValueError, OverflowError):
                 pass
+            if finish_reason == "content_filter":
+                raise ModelError("模型输出被内容过滤，未接受回答或工具调用", usage=counts)
             raise ModelError("模型输出达到单次上限，未接受不完整的回答或工具调用",
                              truncated=True, usage=counts)
         clean = {"role": "assistant", "content": message.get("content") or ""}
